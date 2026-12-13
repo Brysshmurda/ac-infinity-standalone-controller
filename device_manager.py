@@ -29,6 +29,14 @@ class DeviceController:
         """
         self.client = client
     
+    def target_reached(self, device_id, port, target):
+        """Require a known mode before replaying a potentially successful write."""
+        settings = self.client.get_port_settings(device_id, port)
+        mode = int(settings["atType"])
+        if target == 0:
+            return mode == self.MODE_OFF
+        return mode == self.MODE_ON and int(settings["onSelfSpead"]) == target
+
     def set_manual_speed(self, device_id, port, target_speed):
         """Preserve the speed-one startup sequence used by the desktop controls."""
         import time
@@ -59,12 +67,14 @@ class DeviceController:
 
         # Get current speed
         settings = self.client.get_port_settings(device_id, port)
-        current_speed = settings.get('onSelfSpead', 0)
+        current_speed = int(settings.get('onSelfSpead', 0))
         
         # Determine direction
         if current_speed == target_speed:
             if target_speed == 0:
                 return self.turn_off_port(device_id, port)
+            if int(settings.get("atType", self.MODE_ON)) != self.MODE_ON:
+                return self.turn_on_port(device_id, port, target_speed)
             return {"msg": "Already at target speed"}
         
         step = 1 if target_speed > current_speed else -1

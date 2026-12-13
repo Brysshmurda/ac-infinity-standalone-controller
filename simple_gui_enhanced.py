@@ -22,6 +22,7 @@ from config import Config
 from chart_views import ChartViews
 from schedule_view import ScheduleView
 from automation import Automation
+from cloud_policy import CommandCancelled
 import pystray
 from PIL import Image, ImageDraw
 import winreg
@@ -59,7 +60,6 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.port_controls = {}
         self.last_port_speeds = {}
         self.pending_updates = {}
-        self.last_api_request = {}
         self.port_update_locks = {}  # Track which ports are being updated (prevent auto-refresh overwrite)
         self.auto_refresh_active = False
         self.tray_icon = None
@@ -554,7 +554,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     
     def logout(self):
         """Log out and return to login screen, clearing remember me."""
-        self.scheduler.stop()
+        self.scheduler.stop(logout=True)
         self.scheduler.default_callback = None
         self.automation = None
         self.stop_auto_refresh()
@@ -1026,6 +1026,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         # Start scheduler for automation
         if not self.scheduler.running:
             self.automation = Automation(self.controller, self.devices)
+            self.automation.events = self.scheduler.events
             self.scheduler.default_callback = self.automation
             self.scheduler.start()
         
@@ -1209,6 +1210,35 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                     self.refresh_sensors()
                     break
     
+    def refresh_write_controls(self):
+        if not self.selected_device:
+            return
+        device = str(self.selected_device["devId"])
+        blocked = self.scheduler.read_only or device in self.scheduler.paused
+        for control in self.port_controls.values():
+            control["speed_dropdown"].configure(state="disabled" if blocked else "readonly")
+
+    def toggle_monitoring(self):
+        try:
+            self.scheduler.set_read_only(not self.scheduler.read_only)
+        except OSError:
+            pass  # Scheduler queues a monitoring-only alert.
+        self.refresh_write_controls()
+
+    def resume_selected_device(self):
+        device = str(self.selected_device["devId"])
+        reason = self.scheduler.paused.get(device)
+        if reason and messagebox.askyesno(
+            "Resume device writes",
+            f"Paused after {reason}. Resume manual controls and automation for {device}? "
+            "Other active schedules may run immediately."
+        ):
+            try:
+                self.scheduler.resume(device)
+            except OSError:
+                pass  # Scheduler queues a monitoring-only alert.
+            self.refresh_write_controls()
+
     def show_settings_menu(self):
         """Show settings popup menu."""
         menu = tk.Menu(self.root, tearoff=0)
@@ -1220,6 +1250,12 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         menu.add_command(label="Open Log Viewer", command=self.open_log_viewer)
         menu.add_command(label="View Notification Log", command=self.show_notification_log)
         menu.add_command(label="Automation Scheduler", command=self.show_scheduler_window)
+        monitoring = tk.BooleanVar(value=self.scheduler.read_only)
+        menu.add_checkbutton(label="Read-only monitoring (all devices)", variable=monitoring,
+                             command=self.toggle_monitoring)
+        paused = str(self.selected_device["devId"]) in self.scheduler.paused
+        menu.add_command(label="Resume paused device...", command=self.resume_selected_device,
+                         state="normal" if paused else "disabled")
         menu.add_command(label="Set Timer...", command=self.set_timer)
         menu.add_command(label="Cancel Timer", command=self.cancel_timer)
         menu.add_separator()
@@ -1578,6 +1614,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         speed_dropdown.pack(side=tk.LEFT, padx=10)
         speed_dropdown.bind("<<ComboboxSelected>>", lambda e: on_speed_change(speed_var.get()))
         control_dict['speed_dropdown'] = speed_dropdown
+        if self.scheduler.read_only or str(self.selected_device["devId"]) in self.scheduler.paused:
+            speed_dropdown.configure(state="disabled")
         
         if device_type == "Oscillating Fan":
             osc_frame = ttk.Frame(port_frame)
@@ -1590,44 +1628,38 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         return control_dict
     
     def set_port_speed(self, port_num, target_speed):
-        """Set port speed with gradual ramping."""
-        import time
-        import threading
-        
-        # Lock this port to prevent auto-refresh from overwriting during update
-        self.port_update_locks[port_num] = time.time()
-        
-        last_request = self.last_api_request.get(port_num, 0)
-        time_since_last = time.time() - last_request
-        if time_since_last < 1.0:
-            time.sleep(1.0 - time_since_last)
-        
-        self.last_api_request[port_num] = time.time()
-        
-        device_id = self.selected_device.get('devId')
+        """Reserve the user override before starting the worker thread."""
+        device_id = self.selected_device["devId"]
         controller = self.controller
+        try:
+            run = self.scheduler.prepare_manual(
+                device_id, port_num,
+                lambda: controller.set_manual_speed(device_id, port_num, target_speed)
+            )
+        except (CommandCancelled, OSError) as error:
+            self.refresh_write_controls()
+            messagebox.showwarning("Command blocked", str(error))
+            self.update_port_display(port_num)
+            return
 
-        self.log(f"API: Setting Port {port_num} to Speed {target_speed}")
-        
+        token = time.time()
+        self.port_update_locks[port_num] = token
+
+        def finished():
+            if self.port_update_locks.get(port_num) == token:
+                del self.port_update_locks[port_num]
+                if (self.controller is controller and self.selected_device
+                        and self.selected_device["devId"] == device_id):
+                    self.update_port_display(port_num)
+
         def do_update():
             try:
-                controller.set_manual_speed(device_id, port_num, target_speed)
-
-                self.root.after(500, lambda: self.update_port_display(port_num))
-                if port_num in self.port_controls:
-                    self.port_controls[port_num]['is_on_var'].set(target_speed > 0)
-                
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✓ Speed updated")
-            except Exception as e:
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ Error: {e}")
+                run()
             finally:
-                # Release lock after 5 seconds to allow auto-refresh to update again
-                time.sleep(5)
-                if port_num in self.port_update_locks:
-                    del self.port_update_locks[port_num]
-        
+                self.root.after(500, finished)
+
         threading.Thread(target=do_update, daemon=True).start()
-    
+
     def update_port_display(self, port_num):
         """Update single port display."""
         if port_num not in self.port_controls:
@@ -1641,7 +1673,13 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             control = self.port_controls[port_num]
             control['speed_display'].config(text=f"Speed: {current_speed}")
             control['is_on_var'].set(current_speed > 0)
-            
+            control['speed_var'].set(current_speed)
+            control['speed_value_label'].config(text=str(current_speed))
+            control['power_status'].config(
+                text="POWERED ON" if current_speed else "POWERED OFF",
+                foreground="#00AA00" if current_speed else "#CC0000",
+            )
+
             self.last_port_speeds[port_num] = current_speed
         except:
             pass
@@ -1781,6 +1819,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         try:
             if self.automation:
                 event = self.automation.events.get_nowait()
+                if event[2] == "error":
+                    self.refresh_write_controls()
                 self.send_toast(*event)
                 if event[2] == "info":
                     self.refresh_sensors()

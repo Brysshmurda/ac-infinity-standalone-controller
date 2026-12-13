@@ -4,6 +4,7 @@ Provides programmatic access to AC Infinity devices through their cloud API.
 """
 
 import json
+from cloud_policy import CloudError, check_write
 import requests
 from typing import Dict, List
 from datetime import datetime
@@ -78,10 +79,10 @@ class ACInfinityClient:
                 
                 return data.get('data', {})
             else:
-                raise Exception(f"Login failed: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to connect to AC Infinity API: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def get_devices(self) -> List[Dict]:
         """
@@ -109,10 +110,10 @@ class ACInfinityClient:
                 devices = data.get('data', [])
                 return devices
             else:
-                raise Exception(f"Failed to get devices: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to retrieve devices: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def get_device_info(self, device_id: str) -> Dict:
         """
@@ -142,10 +143,10 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data.get('data', {})
             else:
-                raise Exception(f"Failed to get device info: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to retrieve device info: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def get_port_settings(self, device_id: str, port: int) -> Dict:
         """
@@ -176,10 +177,10 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data.get('data', {})
             else:
-                raise Exception(f"Failed to get port settings: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to retrieve port settings: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def set_device_port(self, device_id: str, port: int, setting: Dict) -> Dict:
         """
@@ -263,6 +264,7 @@ class ACInfinityClient:
             # AI controllers require minversion header and PUT method
             headers = self.session.headers.copy()
             headers['minversion'] = '3.5'
+            check_write()
             response = self.session.put(endpoint, headers=headers, timeout=self.TIMEOUT, allow_redirects=False)
             response.raise_for_status()
             
@@ -271,10 +273,10 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data
             else:
-                raise Exception(f"Failed to set port: {data.get('msg', 'Unknown error')} (code: {data.get('code')})")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to set device port: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def _set_standard_controller_port(self, device_id: str, port: int, setting: Dict, current_settings: Dict) -> Dict:
         """Set port settings for standard controllers using addDevMode endpoint."""
@@ -351,6 +353,7 @@ class ACInfinityClient:
         
         try:
             # POST with URL parameters and no body data
+            check_write()
             response = self.session.post(endpoint, data=None, timeout=self.TIMEOUT, allow_redirects=False)
             response.raise_for_status()
             
@@ -359,10 +362,10 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data
             else:
-                raise Exception(f"Failed to set port: {data.get('msg', 'Unknown error')} (code: {data.get('code')})")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to set device port: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def get_device_settings(self, device_id: str) -> Dict:
         """
@@ -391,10 +394,10 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data.get('data', {})
             else:
-                raise Exception(f"Failed to get settings: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to retrieve device settings: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None
     
     def get_device_history(self, device_id: str, start_time: int = None, end_time: int = None) -> List[Dict]:
         """
@@ -434,7 +437,7 @@ class ACInfinityClient:
             if data.get('code') == 200:
                 return data.get('data', [])
             else:
-                raise Exception(f"Failed to get history: {data.get('msg', 'Unknown error')}")
+                raise CloudError.from_status(data.get("code"), response)
                 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Failed to retrieve device history: {type(e).__name__}") from None
+            raise CloudError.from_request(e) from None

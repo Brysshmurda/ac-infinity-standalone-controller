@@ -25,6 +25,10 @@ class ScheduleView:
             tree.delete(*tree.get_children())
             for action in self.scheduler.get_all_actions():
                 status = "✓ Enabled" if action.enabled else "✗ Disabled"
+                if action.enabled and self.scheduler.read_only:
+                    status = "Read-only"
+                elif action.enabled and str(action.device_id) in self.scheduler.paused:
+                    status = "Paused"
                 tree.insert('', 'end', iid=action.action_id, values=(
                     action.action_id[:8],
                     action.description or f"Port {action.port}",

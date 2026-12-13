@@ -45,10 +45,11 @@ class SchedulerTests(unittest.TestCase):
         self.controller.set_speed_gradual.assert_called_once()
 
     def test_failure_retries_without_consuming_once(self):
+        self.controller.target_reached.return_value = False
         self.controller.set_speed_gradual.side_effect = [TimeoutError("offline"), {}]
         self.scheduler._check_due_actions(self.now)
         self.assertIsNone(Scheduler(self.path).get_action("id").last_execution)
-        self.assertEqual(self.dispatch.events.get_nowait()[2], "error")
+        self.assertTrue(self.dispatch.events.empty())  # No toast for each retry.
         self.scheduler._check_due_actions(self.now + timedelta(seconds=1))
         self.assertEqual(self.controller.set_speed_gradual.call_count, 1)
         self.scheduler._check_due_actions(self.now + timedelta(seconds=10))
