@@ -116,7 +116,7 @@ class RetryTests(unittest.TestCase):
         client = Mock()
         client.set_device_port.side_effect = TimeoutError()
         client.get_port_settings.side_effect = [TimeoutError(), {"atType": 1}]
-        self.scheduler.default_callback = Automation(DeviceController(client), [{"devId": "dev"}])
+        self.scheduler.default_callback = Automation(DeviceController(client), [{"devId": "dev", "devPortCount": 1}])
         self.tick(0)
         self.tick(10)
         self.assertIsNone(self.action.last_execution)
@@ -248,7 +248,7 @@ class RetryTests(unittest.TestCase):
                 client = Mock()
                 client.set_device_port.side_effect = TimeoutError()
                 client.get_port_settings.return_value = {"atType": 2, "onSelfSpead": 3}
-                dispatch = Automation(DeviceController(client), [{"devId": "dev"}])
+                dispatch = Automation(DeviceController(client), [{"devId": "dev", "devPortCount": 1}])
                 scheduler = Scheduler(self.path.parent / (kind + ".json"), default_callback=dispatch)
                 action = ScheduleAction("id", "dev", 1, kind, speed, trigger_value="12:00")
                 scheduler.add_action(action)

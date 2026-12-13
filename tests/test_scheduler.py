@@ -15,7 +15,7 @@ class SchedulerTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "schedules.json"
         self.controller = Mock()
-        self.dispatch = Automation(self.controller, [{"devId": "device"}])
+        self.dispatch = Automation(self.controller, [{"devId": "device", "devPortCount": 1}])
         self.scheduler = Scheduler(self.path, default_callback=self.dispatch)
         self.now = datetime(2026, 12, 13, 12, 0, 59)
         self.action = ScheduleAction(

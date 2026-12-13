@@ -39,6 +39,13 @@ within 60 seconds of its target. A missed window does not replay hours later. Ch
 previously saved one-time actions before relying on them. Earlier versions could mark
 them complete without sending a command.
 
+### Controller ports
+
+The desktop controls show connected ports with their original numbers. Scroll to see
+additional ports. The scheduler lists the selected controller's advertised ports and
+any additional reported ports through port 8. If capacity is missing, only reported
+numbers are available. An unavailable target is skipped.
+
 ### Cloud command recovery
 
 - Scheduled commands get at most three attempts per occurrence, including the initial attempt.

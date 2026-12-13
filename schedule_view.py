@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
+from ports import device_choices, port_numbers
 from scheduler import ScheduleAction, ScheduleFrequency
 
 
@@ -54,15 +55,30 @@ class ScheduleView:
 
             # Device & Port
             ttk.Label(frame, text="Device:", font=("Arial", 10, "bold")).grid(row=1, column=0, sticky=tk.W, pady=5)
-            device_names = [d.get('devName', f"Device {i+1}") for i, d in enumerate(self.devices)]
-            device_var = tk.StringVar(value=device_names[0] if device_names else "")
+            choices = device_choices(self.devices)
+            device_names = list(choices)
+            selected = self.selected_device.get("devId")
+            device_var = tk.StringVar(value=next((k for k, v in choices.items() if v == selected), ""))
             device_combo = ttk.Combobox(frame, textvariable=device_var, values=device_names, state="readonly", width=37)
             device_combo.grid(row=1, column=1, sticky=tk.EW, pady=5)
 
             ttk.Label(frame, text="Port:", font=("Arial", 10, "bold")).grid(row=2, column=0, sticky=tk.W, pady=5)
-            port_var = tk.IntVar(value=1)
-            port_spin = ttk.Spinbox(frame, from_=1, to=4, textvariable=port_var, width=10)
-            port_spin.grid(row=2, column=1, sticky=tk.W, pady=5)
+            port_var = tk.StringVar()
+            port_combo = ttk.Combobox(frame, textvariable=port_var, state="readonly", width=10)
+            port_combo.grid(row=2, column=1, sticky=tk.W, pady=5)
+
+            def available_ports():
+                device_id = choices.get(device_var.get())
+                device = next((d for d in self.devices if d.get("devId") == device_id), {})
+                return port_numbers(device)
+
+            def refresh_ports(event=None):
+                numbers = available_ports()
+                port_combo.configure(values=numbers)
+                port_var.set(str(numbers[0]) if numbers else "")
+
+            device_combo.bind("<<ComboboxSelected>>", refresh_ports)
+            refresh_ports()
 
             # Action
             ttk.Label(frame, text="Action:", font=("Arial", 10, "bold")).grid(row=3, column=0, sticky=tk.W, pady=5)
@@ -103,21 +119,14 @@ class ScheduleView:
             def save_action():
                 try:
                     import uuid
-                    # Find device ID from name
-                    device_id = None
-                    for device in self.devices:
-                        if device.get('devName', '') == device_var.get():
-                            device_id = device.get('devId')
-                            break
-
-                    if not device_id:
-                        messagebox.showerror("Error", "Please select a device")
-                        return
+                    device_id = choices.get(device_var.get())
+                    if not device_id or not port_var.get() or int(port_var.get()) not in available_ports():
+                        raise ValueError("Select an available port on the chosen controller.")
 
                     action = ScheduleAction(
                         action_id=str(uuid.uuid4())[:8],
                         device_id=device_id,
-                        port=port_var.get(),
+                        port=int(port_var.get()),
                         action_type=action_var.get(),
                         action_value=speed_var.get() if action_var.get() == "set_speed" else None,
                         trigger_type=trigger_var.get(),

@@ -22,6 +22,7 @@ from config import Config
 from chart_views import ChartViews
 from schedule_view import ScheduleView
 from automation import Automation
+from ports import device_choices, online_ports
 from cloud_policy import CommandCancelled
 import pystray
 from PIL import Image, ImageDraw
@@ -936,7 +937,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         # Device selector (if multiple devices)
         if len(self.devices) > 1:
             ttk.Label(header_frame, text="Device:", font=("Arial", 12)).pack(side=tk.LEFT, padx=5)
-            device_names = [d.get('devName', f"Device {i+1}") for i, d in enumerate(self.devices)]
+            self.device_choices = device_choices(self.devices)
+            device_names = list(self.device_choices)
             self.device_var = tk.StringVar(value=device_names[0])
             device_dropdown = ttk.Combobox(header_frame, textvariable=self.device_var,
                                           values=device_names, state="readonly", width=20)
@@ -1014,8 +1016,17 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                  foreground="gray").grid(row=1, column=2)
         
         # Port controls
-        self.ports_frame = ttk.Frame(main_frame)
-        self.ports_frame.pack(expand=True, fill=tk.BOTH)
+        viewport = ttk.Frame(main_frame)
+        viewport.pack(expand=True, fill=tk.BOTH)
+        canvas = tk.Canvas(viewport, height=180, highlightthickness=0)
+        scroll = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+        self.ports_frame = ttk.Frame(canvas)
+        content = canvas.create_window(0, 0, anchor="nw", window=self.ports_frame)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
+        self.ports_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         
         self.load_port_controls()
         
@@ -1161,19 +1172,15 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.port_controls.clear()
         
         device_id = self.selected_device.get('devId')
-        port_count = self.selected_device.get('devPortCount', 4)
-        ports_data = self.selected_device.get('deviceInfo', {}).get('ports', [])
-        
-        for port_num in range(1, min(port_count + 1, 5)):
-            port_data = next((p for p in ports_data if p.get('port') == port_num), None)
-            
-            if not port_data or port_data.get('online') != 1:
-                continue
-            
+        self.last_port_speeds.clear()
+        for port_num, port_data in online_ports(self.selected_device).items():
             try:
                 port_settings = self.client.get_port_settings(device_id, port_num)
-                dev_setting = port_settings.get('devSetting', {})
-                
+            except Exception as exc:
+                self.log(f"Port {port_num} metadata unavailable: {exc}")
+                port_settings = {}
+            try:
+                dev_setting = (port_settings or {}).get("devSetting") or {}
                 device_type = "Fan"
                 sec_fuc_devtype = dev_setting.get('secFucDevtype', 0)
                 is_open_dose_time = dev_setting.get('isOpenDoseTime', 0)
@@ -1189,7 +1196,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 port_key = f"{device_id}_{port_num}"
                 port_name = self.config.get('port_labels', {}).get(port_key, 
                                                                    f'Port {port_num}')
-                current_speed = port_data.get('speak', 0)
+                current_speed = int(port_data.get('speak') or 0)
                 
                 port_control = self.create_port_control(self.ports_frame, port_num, 
                                                        port_name, device_type, 
@@ -1202,9 +1209,9 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     def on_device_change(self, event=None):
         """Handle device selection change."""
         if hasattr(self, 'device_var'):
-            selected_name = self.device_var.get()
+            selected_id = self.device_choices.get(self.device_var.get())
             for device in self.devices:
-                if device.get('devName', '') == selected_name:
+                if device.get('devId') == selected_id:
                     self.selected_device = device
                     self.load_port_controls()
                     self.refresh_sensors()
@@ -1503,8 +1510,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         """Show port renaming dialog."""
         dialog = tk.Toplevel(self.root)
         dialog.title("Rename Ports")
-        dialog.geometry("400x400")
-        
+        dialog.resizable(False, False)
+
         ttk.Label(dialog, text="Custom Port Labels", 
                  font=("Arial", 14, "bold")).pack(pady=10)
         
@@ -1643,11 +1650,12 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             return
 
         token = time.time()
-        self.port_update_locks[port_num] = token
+        port_key = (device_id, port_num)
+        self.port_update_locks[port_key] = token
 
         def finished():
-            if self.port_update_locks.get(port_num) == token:
-                del self.port_update_locks[port_num]
+            if self.port_update_locks.get(port_key) == token:
+                del self.port_update_locks[port_key]
                 if (self.controller is controller and self.selected_device
                         and self.selected_device["devId"] == device_id):
                     self.update_port_display(port_num)
@@ -2036,43 +2044,43 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         except Exception as e:
             self.log(f"Error refreshing sensors: {e}")
     
+    def apply_inventory(self, devices, client):
+        """Update the current selection on the Tk thread, ignoring expired sessions."""
+        if client is not self.client or not self.selected_device or not devices:
+            return
+        self.devices = devices
+        if self.automation:
+            self.automation.update_devices(devices)
+        current_id = self.selected_device["devId"]
+        current = next((d for d in devices if d.get("devId") == current_id), None)
+        if current is None:
+            self.selected_device = {"devId": current_id, "deviceInfo": {}}
+        else:
+            self.selected_device = current
+        if set(online_ports(self.selected_device)) != set(self.port_controls):
+            self.load_port_controls()
+        self.update_ui_from_background()
+
     def refresh_all(self):
-        """Refresh all displays."""
         try:
-            self.devices = self.client.get_devices()
-            if self.devices:
-                # Find current device in updated list
-                current_id = self.selected_device.get('devId')
-                for device in self.devices:
-                    if device.get('devId') == current_id:
-                        self.selected_device = device
-                        break
+            self.apply_inventory(self.client.get_devices(), self.client)
         except Exception as e:
             self.log(f"Error refreshing device data: {e}")
-        
-        self.refresh_sensors()
-        
-        for port_num in self.port_controls.keys():
-            self.update_port_display(port_num)
-    
+
     def auto_refresh(self):
         """Background auto-refresh."""
         if not self.auto_refresh_active:
             return
         
+        client = self.client
+
         def background_refresh():
             try:
-                devices = self.client.get_devices()
-                if devices:
-                    current_id = self.selected_device.get('devId')
-                    for device in devices:
-                        if device.get('devId') == current_id:
-                            self.selected_device = device
-                            break
-                    self.root.after(0, self.update_ui_from_background)
-            except:
+                devices = client.get_devices()
+                self.root.after(0, self.apply_inventory, devices, client)
+            except Exception:
                 pass
-        
+
         threading.Thread(target=background_refresh, daemon=True).start()
         try:
             interval = int(self.config.get('refresh_interval_ms', 5000))
@@ -2094,24 +2102,22 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     def check_and_update_port_speeds(self):
         """Check and update port speeds if changed."""
         try:
-            ports_data = self.selected_device.get('deviceInfo', {}).get('ports', [])
-            
-            for port_num in self.port_controls.keys():
+            ports_data = online_ports(self.selected_device)
+            for port_num in self.port_controls:
                 try:
-                    # Skip ports that are currently being updated manually
-                    if port_num in self.port_update_locks:
+                    if (self.selected_device["devId"], port_num) in self.port_update_locks:
                         continue
-                    
-                    port_data = next((p for p in ports_data if p.get('port') == port_num), None)
+                    port_data = ports_data.get(port_num)
                     if not port_data:
                         continue
-                    
-                    current_speed = port_data.get('speak', 0)
+                    current_speed = int(port_data.get('speak') or 0)
                     last_speed = self.last_port_speeds.get(port_num, -1)
                     
                     if current_speed != last_speed:
                         self.last_port_speeds[port_num] = current_speed
                         control = self.port_controls[port_num]
+                        control['speed_var'].set(current_speed)
+                        control['speed_value_label'].config(text=str(current_speed))
                         control['speed_display'].config(text=f"Speed: {current_speed}")
                         
                         if current_speed == 0:
