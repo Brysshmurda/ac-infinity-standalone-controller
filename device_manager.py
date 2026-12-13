@@ -5,6 +5,7 @@ Provides helper functions for common device operations.
 
 from typing import Dict, List, Optional
 from ac_infinity_client import ACInfinityClient
+from readings import decode_readings
 
 
 class DeviceController:
@@ -29,6 +30,24 @@ class DeviceController:
         """
         self.client = client
     
+    def target_reached(self, device_id, port, target):
+        """Require a known mode before replaying a potentially successful write."""
+        settings = self.client.get_port_settings(device_id, port)
+        mode = int(settings["atType"])
+        if target == 0:
+            return mode == self.MODE_OFF
+        return mode == self.MODE_ON and int(settings["onSelfSpead"]) == target
+
+    def set_manual_speed(self, device_id, port, target_speed):
+        """Preserve the speed-one startup sequence used by the desktop controls."""
+        import time
+
+        if target_speed == 1:
+            self.set_speed_gradual(device_id, port, 2, step_delay=1.0)
+            time.sleep(1.1)
+            return self.set_speed_gradual(device_id, port, 1, step_delay=1.0)
+        return self.set_speed_gradual(device_id, port, target_speed, step_delay=3.0)
+
     def set_speed_gradual(self, device_id: str, port: int, target_speed: int, step_delay: float = 0.5) -> Dict:
         """
         Gradually change port speed to avoid equipment damage.
@@ -44,12 +63,19 @@ class DeviceController:
         """
         import time
         
+        if type(target_speed) is not int or not 0 <= target_speed <= 10:
+            raise ValueError("Speed must be between 0 and 10")
+
         # Get current speed
         settings = self.client.get_port_settings(device_id, port)
-        current_speed = settings.get('onSelfSpead', 0)
+        current_speed = int(settings.get('onSelfSpead', 0))
         
         # Determine direction
         if current_speed == target_speed:
+            if target_speed == 0:
+                return self.turn_off_port(device_id, port)
+            if int(settings.get("atType", self.MODE_ON)) != self.MODE_ON:
+                return self.turn_on_port(device_id, port, target_speed)
             return {"msg": "Already at target speed"}
         
         step = 1 if target_speed > current_speed else -1
@@ -267,60 +293,8 @@ class SensorMonitor:
         if not device:
             raise Exception(f"Device {device_id} not found")
         
-        device_info = device.get('deviceInfo', {})
-        
-        # Check for probe sensors first (these measure inside the tent)
-        # Sensors are located in deviceInfo.sensors, not at device root level
-        sensors = device_info.get('sensors', [])
-        probe_temp_f = None
-        probe_humidity = None
-        probe_vpd = None
-        
-        if sensors:
-            for sensor in sensors:
-                sensor_type = sensor.get('sensorType')
-                sensor_data = sensor.get('sensorData')
-                if sensor_data is not None:
-                    # Type 0 = Probe Temp F, Type 2 = Probe Humidity, Type 3 = Probe VPD
-                    if sensor_type == 0:
-                        probe_temp_f = sensor_data / 100.0
-                    elif sensor_type == 2:
-                        probe_humidity = sensor_data / 100.0
-                    elif sensor_type == 3:
-                        probe_vpd = sensor_data / 100.0
-        
-        # Use probe sensors if available, otherwise fall back to controller sensors
-        if probe_temp_f is not None:
-            temp_f = probe_temp_f
-            temp_c = (temp_f - 32) * 5/9
-        else:
-            # AC Infinity stores values as integers (multiply by 100)
-            temp_c = device_info.get('temperature', 0) / 100.0
-            temp_f = device_info.get('temperatureF', 0) / 100.0
-        
-        if probe_humidity is not None:
-            humidity = probe_humidity
-        else:
-            humidity = device_info.get('humidity', 0) / 100.0
-        
-        if probe_vpd is not None:
-            vpd = probe_vpd
-        else:
-            vpd = device_info.get('vpdnums', 0) / 100.0 if 'vpdnums' in device_info else None
-        
-        sensor_location = 'probe' if (probe_temp_f or probe_humidity or probe_vpd) else 'controller'
-        
-        readings = {
-            "temperature_c": temp_c,
-            "temperature_f": temp_f,
-            "humidity": humidity,
-            "vpd": vpd,
-            "online": device_info.get('online') == 1,
-            "sensor_location": sensor_location
-        }
-        
-        return readings
-    
+        return decode_readings(device.get("deviceInfo"))
+
     def get_history(self, device_id: str, hours: int = 24) -> List[Dict]:
         """
         Get historical sensor data.
