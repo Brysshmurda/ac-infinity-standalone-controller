@@ -46,6 +46,13 @@ additional ports. The scheduler lists the selected controller's advertised ports
 any additional reported ports through port 8. If capacity is missing, only reported
 numbers are available. An unavailable target is skipped.
 
+### Sensor readings
+
+The current panel, alerts and charts use the first available source for each metric,
+preferring probe data and falling back to controller fields. Source labels describe
+the API fields, not the physical location of the sensor. Missing values display as
+`--` and leave gaps in charts. Switching controllers starts a new chart history.
+
 ### Cloud command recovery
 
 - Scheduled commands get at most three attempts per occurrence, including the initial attempt.

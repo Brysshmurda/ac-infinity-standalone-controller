@@ -5,6 +5,7 @@ Provides helper functions for common device operations.
 
 from typing import Dict, List, Optional
 from ac_infinity_client import ACInfinityClient
+from readings import decode_readings
 
 
 class DeviceController:
@@ -292,60 +293,8 @@ class SensorMonitor:
         if not device:
             raise Exception(f"Device {device_id} not found")
         
-        device_info = device.get('deviceInfo', {})
-        
-        # Check for probe sensors first (these measure inside the tent)
-        # Sensors are located in deviceInfo.sensors, not at device root level
-        sensors = device_info.get('sensors', [])
-        probe_temp_f = None
-        probe_humidity = None
-        probe_vpd = None
-        
-        if sensors:
-            for sensor in sensors:
-                sensor_type = sensor.get('sensorType')
-                sensor_data = sensor.get('sensorData')
-                if sensor_data is not None:
-                    # Type 0 = Probe Temp F, Type 2 = Probe Humidity, Type 3 = Probe VPD
-                    if sensor_type == 0:
-                        probe_temp_f = sensor_data / 100.0
-                    elif sensor_type == 2:
-                        probe_humidity = sensor_data / 100.0
-                    elif sensor_type == 3:
-                        probe_vpd = sensor_data / 100.0
-        
-        # Use probe sensors if available, otherwise fall back to controller sensors
-        if probe_temp_f is not None:
-            temp_f = probe_temp_f
-            temp_c = (temp_f - 32) * 5/9
-        else:
-            # AC Infinity stores values as integers (multiply by 100)
-            temp_c = device_info.get('temperature', 0) / 100.0
-            temp_f = device_info.get('temperatureF', 0) / 100.0
-        
-        if probe_humidity is not None:
-            humidity = probe_humidity
-        else:
-            humidity = device_info.get('humidity', 0) / 100.0
-        
-        if probe_vpd is not None:
-            vpd = probe_vpd
-        else:
-            vpd = device_info.get('vpdnums', 0) / 100.0 if 'vpdnums' in device_info else None
-        
-        sensor_location = 'probe' if (probe_temp_f or probe_humidity or probe_vpd) else 'controller'
-        
-        readings = {
-            "temperature_c": temp_c,
-            "temperature_f": temp_f,
-            "humidity": humidity,
-            "vpd": vpd,
-            "online": device_info.get('online') == 1,
-            "sensor_location": sensor_location
-        }
-        
-        return readings
-    
+        return decode_readings(device.get("deviceInfo"))
+
     def get_history(self, device_id: str, hours: int = 24) -> List[Dict]:
         """
         Get historical sensor data.

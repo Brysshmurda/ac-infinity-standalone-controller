@@ -2,16 +2,29 @@ import tkinter as tk
 from tkinter import ttk
 
 
+def draw_series(canvas, times, values, x_to_px, y_to_px, color):
+    """Leave gaps when samples are missing."""
+    points = []
+    for x, y in zip(times, values):
+        if y != y:  # NaN marks a missing sample.
+            if len(points) >= 4:
+                canvas.create_line(*points, fill=color, width=2)
+            points = []
+        else:
+            points.extend((x_to_px(x), y_to_px(y)))
+    if len(points) >= 4:
+        canvas.create_line(*points, fill=color, width=2)
+
+
 class ChartViews:
     def sample_history(self):
         import time
         now = time.time()
-        # Append sample if values available
-        if self.latest_inside_temp is not None and self.latest_inside_humidity is not None:
-            self.history['timestamps'].append(now)
-            self.history['inside_temp'].append(self.latest_inside_temp)
-            self.history['inside_humidity'].append(self.latest_inside_humidity)
-            self.history['inside_vpd'].append(self.latest_inside_vpd if self.latest_inside_vpd is not None else float('nan'))
+        values = (self.latest_inside_temp, self.latest_inside_humidity, self.latest_inside_vpd)
+        if any(value is not None for value in values) or self.history["timestamps"]:
+            self.history["timestamps"].append(now)
+            for name, value in zip(("inside_temp", "inside_humidity", "inside_vpd"), values):
+                self.history[name].append(value if value is not None else float("nan"))
             # Prune older than 12 hours (43200 seconds)
             cutoff = now - 43200
             while self.history['timestamps'] and self.history['timestamps'][0] < cutoff:
@@ -33,7 +46,7 @@ class ChartViews:
             self.chart_window.lift()
             return
         win = tk.Toplevel(self.root)
-        win.title("Live Chart – Inside Temp/Humidity/VPD (12h)")
+        win.title("Live Chart – Current Temp/Humidity/VPD (12h)")
         win.geometry("1100x500")
         controls = ttk.Frame(win)
         controls.pack(fill=tk.X, padx=10, pady=(10, 0))
@@ -169,26 +182,12 @@ class ChartViews:
             vpd_val = vpd_ymin + (vpd_ymax - vpd_ymin) * (4 - i) / 4
             c.create_text(pad_left + plot_w + 5, gy, anchor='w', text=f'{vpd_val:.1f} kPa', fill='#1B9E3E', font=('Arial', 9))
         # Draw series
-        def draw_series(data, color):
-            pts = []
-            for xi, yi in zip(xdata, data):
-                if yi != yi:  # NaN
-                    continue
-                pts.extend([x_to_px(xi), y_to_px_primary(yi)])
-            if len(pts) >= 4:
-                c.create_line(*pts, fill=color, width=2)
         if self.chart_show_temp:
-            draw_series(tdata, '#FF6B35')     # Temp: orange
+            draw_series(c, xdata, tdata, x_to_px, y_to_px_primary, "#FF6B35")
         if self.chart_show_humidity:
-            draw_series(hdata, '#004E89')     # Humidity: blue
+            draw_series(c, xdata, hdata, x_to_px, y_to_px_primary, "#004E89")
         if self.chart_show_vpd:
-            pts = []
-            for xi, yi in zip(xdata, vdata):
-                if yi != yi:
-                    continue
-                pts.extend([x_to_px(xi), y_to_px_vpd(yi)])
-            if len(pts) >= 4:
-                c.create_line(*pts, fill='#1B9E3E', width=2)
+            draw_series(c, xdata, vdata, x_to_px, y_to_px_vpd, "#1B9E3E")
         # X-axis label
         c.create_text(w/2, h - 10, text='Time (visible window) →', fill='#333333', font=('Arial', 10))
         # Y-axis label
@@ -258,13 +257,7 @@ class ChartViews:
             c.create_line(pad_left - 4, gy, pad_left, gy, fill='#b5b5b5', width=1)
             v += 0.1
         # Series line
-        pts = []
-        for xi, yi in zip(xdata, vdata):
-            if yi != yi:
-                continue
-            pts.extend([x_to_px(xi), y_to_px(yi)])
-        if len(pts) >= 4:
-            c.create_line(*pts, fill='#1B9E3E', width=2)
+        draw_series(c, xdata, vdata, x_to_px, y_to_px, "#1B9E3E")
         # Labels
         c.create_text(w/2, h - 10, text='Time (visible window) →', fill='#333333', font=('Arial', 10))
         c.create_text(10, h/2, text='VPD (kPa)', fill='#333333', font=('Arial', 10), angle=90)

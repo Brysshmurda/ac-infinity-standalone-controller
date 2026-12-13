@@ -23,6 +23,7 @@ from chart_views import ChartViews
 from schedule_view import ScheduleView
 from automation import Automation
 from ports import device_choices, online_ports
+from readings import decode_readings
 from cloud_policy import CommandCancelled
 import pystray
 from PIL import Image, ImageDraw
@@ -966,32 +967,33 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         sensor_frame.pack(fill=tk.X, pady=(0, 15))
         
         # Inside tent (probe) sensors
-        inside_frame = ttk.LabelFrame(sensor_frame, text="Inside Tent (Probe)", padding="10")
+        inside_frame = ttk.LabelFrame(sensor_frame, text="Current readings", padding="10")
         inside_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         
         inside_display = ttk.Frame(inside_frame)
         inside_display.pack()
         
+        self.source_labels = {}
         self.inside_temp_label = ttk.Label(inside_display, text="--°F", 
                                           font=("Arial", 16, "bold"), foreground="#FF6B35")
         self.inside_temp_label.grid(row=0, column=0, padx=15)
-        ttk.Label(inside_display, text="Temp", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=0)
+        self.source_labels["temperature_f"] = ttk.Label(inside_display, text="Temp", foreground="gray")
+        self.source_labels["temperature_f"].grid(row=1, column=0)
         
         self.inside_humidity_label = ttk.Label(inside_display, text="--%", 
                                               font=("Arial", 16, "bold"), foreground="#004E89")
         self.inside_humidity_label.grid(row=0, column=1, padx=15)
-        ttk.Label(inside_display, text="Humidity", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=1)
+        self.source_labels["humidity"] = ttk.Label(inside_display, text="Humidity", foreground="gray")
+        self.source_labels["humidity"].grid(row=1, column=1)
         
         self.inside_vpd_label = ttk.Label(inside_display, text="-- kPa", 
                                          font=("Arial", 16, "bold"), foreground="#1B9E3E")
         self.inside_vpd_label.grid(row=0, column=2, padx=15)
-        ttk.Label(inside_display, text="VPD", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=2)
+        self.source_labels["vpd"] = ttk.Label(inside_display, text="VPD", foreground="gray")
+        self.source_labels["vpd"].grid(row=1, column=2)
         
         # Outside/room (controller) sensors
-        outside_frame = ttk.LabelFrame(sensor_frame, text="Outside/Room (Controller)", padding="10")
+        outside_frame = ttk.LabelFrame(sensor_frame, text="Controller fields", padding="10")
         outside_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
         
         outside_display = ttk.Frame(outside_frame)
@@ -1696,12 +1698,14 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         """Build tray tooltip showing latest readings and timer state."""
         try:
             parts = []
-            if self.latest_inside_temp is not None and self.latest_inside_humidity is not None:
-                vpd_in = f"{self.latest_inside_vpd:.2f} kPa" if self.latest_inside_vpd is not None else "-- kPa"
-                parts.append(f"Inside: {self.latest_inside_temp:.1f}°F {self.latest_inside_humidity:.1f}% {vpd_in}")
-            if self.latest_outside_temp is not None and self.latest_outside_humidity is not None:
-                vpd_out = f"{self.latest_outside_vpd:.2f} kPa" if self.latest_outside_vpd is not None else "-- kPa"
-                parts.append(f"Outside: {self.latest_outside_temp:.1f}°F {self.latest_outside_humidity:.1f}% {vpd_out}")
+            for panel, title in (("inside", "Current"), ("outside", "Controller")):
+                metrics = []
+                for key, unit in (("temp", "\N{DEGREE SIGN}F"), ("humidity", "%"), ("vpd", " kPa")):
+                    value = getattr(self, f"latest_{panel}_{key}")
+                    if value is not None:
+                        metrics.append(f"{value:.2f}{unit}")
+                if metrics:
+                    parts.append(title + " " + " ".join(metrics))
             # Timer status if active
             if self.timer_end_ts:
                 remaining = int(max(0, self.timer_end_ts - time.time()))
@@ -1818,7 +1822,10 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 self.last_alert_time = current_time
                 self.last_alert_message = toast_message
         else:
-            self.alert_indicator.config(text="✓ Normal", foreground="#00AA00")
+            if inside_temp is None or inside_humidity is None:
+                self.alert_indicator.config(text="Incomplete readings", foreground="gray")
+            else:
+                self.alert_indicator.config(text="✓ Normal", foreground="#00AA00")
             self.last_alert_message = None
             self.last_alert_time = 0  # Reset cooldown when back to normal
 
@@ -1956,94 +1963,37 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             pass
     
     def refresh_sensors(self):
-        """Refresh sensor readings."""
-        try:
-            device_id = self.selected_device.get('devId')
-            device_info = self.selected_device.get('deviceInfo', {})
-            
-            # Inside (probe)
-            sensors = device_info.get('sensors', [])
-            inside_temp = None
-            inside_humidity = None
-            inside_vpd = None
-            
-            for sensor in sensors:
-                sensor_type = sensor.get('sensorType')
-                sensor_data = sensor.get('sensorData', 0)
-                if sensor_type == 0:
-                    inside_temp = sensor_data / 100.0
-                elif sensor_type == 2:
-                    inside_humidity = sensor_data / 100.0
-                elif sensor_type == 3:
-                    inside_vpd = sensor_data / 100.0
-            
-            # Outside (controller)
-            outside_temp = device_info.get('temperatureF', 0) / 100.0
-            outside_humidity = device_info.get('humidity', 0) / 100.0
-            outside_vpd_raw = device_info.get('vpdnums', 0)
-            outside_vpd = outside_vpd_raw / 100.0 if outside_vpd_raw else None
-            
-            # Update displays with color coding
-            if inside_temp is not None:
-                temp_color = self.get_value_color(inside_temp, 'temp')
-                hum_color = self.get_value_color(inside_humidity, 'humidity')
-                vpd_color = self.get_value_color(inside_vpd, 'vpd')
+        """Render available metrics without treating absent fields as zeros."""
+        if not self.selected_device:
+            return
+        device_id = self.selected_device.get("devId")
+        if getattr(self, "_history_device", None) != device_id:
+            self._history_device = device_id
+            for series in self.history.values():
+                series.clear()
+            self.trend_last_values.clear()
+            self.last_alert_time = 0
+        readings = decode_readings(self.selected_device.get("deviceInfo"))
+        metrics = (
+            ("temperature_f", "temp", "Temp", "\N{DEGREE SIGN}F", 0.2),
+            ("humidity", "humidity", "Humidity", "%", 0.5),
+            ("vpd", "vpd", "VPD", " kPa", 0.03),
+        )
+        for field, kind, name, unit, tolerance in metrics:
+            source = readings["sources"][field]
+            self.source_labels[field].configure(text=f"{name} ({source})")
+            for panel, values in (("inside", readings), ("outside", readings["controller"])):
+                value = values[field]
+                key = f"{panel}_{kind}"
+                setattr(self, "latest_" + key, value)
+                arrow = self._trend_arrow(key, value, tolerance)
+                text = "--" if value is None else f"{value:.2f}{unit}{arrow}"
+                getattr(self, key + "_label").configure(
+                    text=text, foreground=self.get_value_color(value, kind)
+                )
+        self.check_alerts(readings["temperature_f"], readings["humidity"])
+        self._update_tray_title()
 
-                temp_arrow = self._trend_arrow('inside_temp', inside_temp, 0.2)
-                hum_arrow = self._trend_arrow('inside_humidity', inside_humidity, 0.5)
-                vpd_arrow = self._trend_arrow('inside_vpd', inside_vpd, 0.03)
-                
-                self.inside_temp_label.config(text=f"{inside_temp:.1f}°F{temp_arrow}", foreground=temp_color)
-                self.inside_humidity_label.config(text=f"{inside_humidity:.1f}%{hum_arrow}", foreground=hum_color)
-                if inside_vpd is not None:
-                    self.inside_vpd_label.config(text=f"{inside_vpd:.2f} kPa{vpd_arrow}", foreground=vpd_color)
-                else:
-                    self.inside_vpd_label.config(text="-- kPa", foreground="#888888")
-                # Store latest values for sampler and tray tooltip
-                self.latest_inside_temp = inside_temp
-                self.latest_inside_humidity = inside_humidity
-                self.latest_inside_vpd = inside_vpd
-                
-                # Check alerts
-                self.check_alerts(inside_temp, inside_humidity)
-            else:
-                self.inside_temp_label.config(text="No Probe", foreground="#888888")
-                self.inside_humidity_label.config(text="--", foreground="#888888")
-                self.inside_vpd_label.config(text="--", foreground="#888888")
-                self.alert_indicator.config(text="", foreground="gray")
-                # Clear latest if no probe
-                self.latest_inside_temp = None
-                self.latest_inside_humidity = None
-                self.latest_inside_vpd = None
-                self._trend_arrow('inside_temp', None, 0)
-                self._trend_arrow('inside_humidity', None, 0)
-                self._trend_arrow('inside_vpd', None, 0)
-            
-            # Color code outside sensors too
-            out_temp_color = self.get_value_color(outside_temp, 'temp')
-            out_hum_color = self.get_value_color(outside_humidity, 'humidity')
-            out_vpd_color = self.get_value_color(outside_vpd, 'vpd')
-            
-            out_temp_arrow = self._trend_arrow('outside_temp', outside_temp, 0.2)
-            out_hum_arrow = self._trend_arrow('outside_humidity', outside_humidity, 0.5)
-            out_vpd_arrow = self._trend_arrow('outside_vpd', outside_vpd, 0.03)
-
-            self.outside_temp_label.config(text=f"{outside_temp:.1f}°F{out_temp_arrow}", foreground=out_temp_color)
-            self.outside_humidity_label.config(text=f"{outside_humidity:.1f}%{out_hum_arrow}", foreground=out_hum_color)
-            if outside_vpd is not None:
-                self.outside_vpd_label.config(text=f"{outside_vpd:.2f} kPa{out_vpd_arrow}", foreground=out_vpd_color)
-            else:
-                self.outside_vpd_label.config(text="-- kPa", foreground="#888888")
-            # Store latest outside values
-            self.latest_outside_temp = outside_temp
-            self.latest_outside_humidity = outside_humidity
-            self.latest_outside_vpd = outside_vpd
-            
-            # Update tray tooltip with current summary (includes timer if active)
-            self._update_tray_title()
-        except Exception as e:
-            self.log(f"Error refreshing sensors: {e}")
-    
     def apply_inventory(self, devices, client):
         """Update the current selection on the Tk thread, ignoring expired sessions."""
         if client is not self.client or not self.selected_device or not devices:
