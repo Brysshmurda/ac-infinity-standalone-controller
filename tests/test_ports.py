@@ -43,6 +43,7 @@ class PortTests(unittest.TestCase):
     def test_gui_loads_high_ports_even_if_metadata_fails(self):
         gui = Mock(selected_device=self.large, port_controls={}, last_port_speeds={}, config={"port_labels": {"large_8": "Vent"}})
         gui.ports_frame.winfo_children.return_value = []
+        gui.create_port_control.side_effect = lambda *args: {}
         gui.client.get_port_settings.side_effect = TimeoutError()
         GUI.load_port_controls(gui)
         self.assertEqual(gui.last_port_speeds[8], 5)

@@ -46,6 +46,15 @@ additional ports. The scheduler lists the selected controller's advertised ports
 any additional reported ports through port 8. If capacity is missing, only reported
 numbers are available. An unavailable target is skipped.
 
+### Equipment labels
+
+Open **Settings > Port Labels and Equipment** to choose a local display name and
+equipment type for each connected port. Choose **Automatic** to clear an override.
+For example, two fans on ports 1 and 6, a humidifier on 7 and an exhaust fan on 8
+can be labeled independently of any other controller. Automatic labels use known
+metadata and exact name matches. Unrecognized devices show **Unknown**.
+A label describes equipment only. It never enables a control or sends a command.
+
 ### Sensor readings
 
 The current panel, alerts and charts use the first available source for each metric,

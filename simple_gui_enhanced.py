@@ -24,6 +24,7 @@ from schedule_view import ScheduleView
 from automation import Automation
 from ports import device_choices, online_ports
 from readings import decode_readings
+from device_type_manager import EQUIPMENT, identify_equipment, save_port_preferences
 from cloud_policy import CommandCancelled
 import pystray
 from PIL import Image, ImageDraw
@@ -462,6 +463,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                     raise ValueError("Invalid settings file format")
             # Merge imported settings over current config
             self.config.update(Config.portable(data))
+            self.refresh_port_labels()
             Config.save(self.config)
             # Apply immediate UI updates where possible
             self.update_legend()
@@ -1182,20 +1184,10 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 self.log(f"Port {port_num} metadata unavailable: {exc}")
                 port_settings = {}
             try:
-                dev_setting = (port_settings or {}).get("devSetting") or {}
-                device_type = "Fan"
-                sec_fuc_devtype = dev_setting.get('secFucDevtype', 0)
-                is_open_dose_time = dev_setting.get('isOpenDoseTime', 0)
-                
-                if sec_fuc_devtype == 1793:
-                    device_type = "Oscillating Fan"
-                elif is_open_dose_time == 1:
-                    device_type = "Light"
-                elif port_num == 1:
-                    device_type = "Inline Fan"
-                
-                # Get custom label if exists
                 port_key = f"{device_id}_{port_num}"
+                override = self.config.get("port_types", {}).get(port_key)
+                detected = identify_equipment(port_settings, port_data)
+                device_type = EQUIPMENT.get(override, detected["name"])
                 port_name = self.config.get('port_labels', {}).get(port_key, 
                                                                    f'Port {port_num}')
                 current_speed = int(port_data.get('speak') or 0)
@@ -1203,6 +1195,9 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 port_control = self.create_port_control(self.ports_frame, port_num, 
                                                        port_name, device_type, 
                                                        current_speed, True)
+                if detected["devtype"] == 1793:
+                    ttk.Label(port_control["frame"], text="Oscillation is controlled on the device.").pack(anchor=tk.W)
+                port_control["detected"] = detected
                 self.port_controls[port_num] = port_control
                 self.last_port_speeds[port_num] = current_speed
             except Exception as e:
@@ -1253,7 +1248,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Alert Settings", command=self.show_alert_settings)
         menu.add_command(label="Color Ranges", command=self.show_color_ranges)
-        menu.add_command(label="Rename Ports", command=self.show_rename_ports)
+        menu.add_command(label="Port Labels and Equipment", command=self.show_rename_ports)
         menu.add_command(label="Open Live Chart", command=self.open_live_chart)
         menu.add_command(label="Open VPD Chart", command=self.open_vpd_chart)
         menu.add_command(label="Open Log Viewer", command=self.open_log_viewer)
@@ -1509,56 +1504,66 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             row=7, column=0, columnspan=2, pady=20)
     
     def show_rename_ports(self):
-        """Show port renaming dialog."""
+        """Edit local labels and equipment hints without sending device commands."""
         dialog = tk.Toplevel(self.root)
-        dialog.title("Rename Ports")
+        dialog.title("Port Labels and Equipment")
         dialog.resizable(False, False)
-
-        ttk.Label(dialog, text="Custom Port Labels", 
-                 font=("Arial", 14, "bold")).pack(pady=10)
-        
-        frame = ttk.Frame(dialog, padding="20")
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=18)
         frame.pack(fill=tk.BOTH, expand=True)
-        
-        device_id = self.selected_device.get('devId')
+        device_id = self.selected_device["devId"]
         entries = {}
-        
-        row = 0
-        for port_num in sorted(self.port_controls.keys()):
-            port_key = f"{device_id}_{port_num}"
-            current_label = self.config.get('port_labels', {}).get(port_key, f'Port {port_num}')
-            
-            ttk.Label(frame, text=f"Port {port_num}:", 
-                     font=("Arial", 10, "bold")).grid(row=row, column=0, sticky=tk.W, pady=5)
-            
-            var = tk.StringVar(value=current_label)
-            entry = ttk.Entry(frame, textvariable=var, width=25)
-            entry.grid(row=row, column=1, padx=10, pady=5)
-            entries[port_key] = var
-            row += 1
-        
+        ttk.Label(frame, text="Local labels only. Equipment type does not change device controls.").grid(
+            row=0, column=0, columnspan=4, pady=(0, 14))
+        for col, title in enumerate(("Port", "Display name", "Equipment type", "Auto detection")):
+            ttk.Label(frame, text=title, font=("Arial", 10, "bold")).grid(
+                row=1, column=col, sticky=tk.W, padx=6)
+
+        options = {"Automatic": None, **{name: kind for kind, name in EQUIPMENT.items()}}
+        for row, (port, control) in enumerate(sorted(self.port_controls.items()), 2):
+            key = f"{device_id}_{port}"
+            label = tk.StringVar(value=self.config.get("port_labels", {}).get(key, f"Port {port}"))
+            kind = self.config.get("port_types", {}).get(key)
+            choice = tk.StringVar(value=EQUIPMENT.get(kind, "Automatic"))
+            ttk.Label(frame, text=str(port)).grid(row=row, column=0, padx=6)
+            ttk.Entry(frame, textvariable=label, width=22).grid(row=row, column=1, padx=6, pady=5)
+            ttk.Combobox(frame, textvariable=choice, values=list(options), state="readonly",
+                         width=18).grid(row=row, column=2, padx=6)
+            detected = control["detected"]
+            hint = detected["name"]
+            if detected["source"] != "unknown":
+                hint += f" ({detected['source']})"
+            ttk.Label(frame, text=hint).grid(row=row, column=3, sticky=tk.W, padx=6)
+            entries[port] = (label, choice)
+
         def save_labels():
-            if 'port_labels' not in self.config:
-                self.config['port_labels'] = {}
-            
-            for port_key, var in entries.items():
-                self.config['port_labels'][port_key] = var.get()
-            
+            for port, (label, choice) in entries.items():
+                save_port_preferences(self.config, device_id, port, label.get(), options[choice.get()])
             Config.save(self.config)
-            self.load_port_controls()  # Reload with new labels
-            messagebox.showinfo("Success", "Port labels saved!")
+            if self.selected_device.get("devId") == device_id:
+                self.refresh_port_labels()
             dialog.destroy()
-        
-        ttk.Button(frame, text="Save Labels", command=save_labels).grid(
-            row=row, column=0, columnspan=2, pady=20)
-    
+
+        ttk.Button(frame, text="Save", command=save_labels).grid(
+            row=len(entries) + 2, column=0, columnspan=4, pady=(14, 0))
+
+    def refresh_port_labels(self):
+        device_id = self.selected_device["devId"]
+        for port, control in self.port_controls.items():
+            key = f"{device_id}_{port}"
+            label = self.config.get("port_labels", {}).get(key, f"Port {port}")
+            kind = self.config.get("port_types", {}).get(key)
+            equipment = EQUIPMENT.get(kind, control["detected"]["name"])
+            control["frame"].configure(text=f"{label} ({equipment})")
+
     def create_port_control(self, parent, port_num, port_name, device_type, 
                            current_speed, is_online):
         """Create simplified port control."""
         port_frame = ttk.LabelFrame(parent, text=f"{port_name} ({device_type})", padding="15")
         port_frame.pack(fill=tk.X, pady=5)
         
-        control_dict = {'port_num': port_num}
+        control_dict = {'port_num': port_num, 'frame': port_frame}
         
         # Status indicator
         status_frame = ttk.Frame(port_frame)
@@ -1625,14 +1630,6 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         control_dict['speed_dropdown'] = speed_dropdown
         if self.scheduler.read_only or str(self.selected_device["devId"]) in self.scheduler.paused:
             speed_dropdown.configure(state="disabled")
-        
-        if device_type == "Oscillating Fan":
-            osc_frame = ttk.Frame(port_frame)
-            osc_frame.pack(fill=tk.X, pady=(10, 0))
-            
-            ttk.Label(osc_frame, 
-                     text="Note: Oscillation settings are hardware-controlled and read-only",
-                     font=("Arial", 9), foreground="#FF6B35").pack(side=tk.LEFT)
         
         return control_dict
     
