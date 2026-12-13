@@ -40,15 +40,15 @@ class EquipmentTests(unittest.TestCase):
                 Config.save(config)
                 saved = Config.load()
         gui = Mock(selected_device={"devId": "large"}, config=saved,
-                   port_controls={port: {"frame": Mock(), "detected": identify_equipment({})}
+                   port_controls={port: {"row": Mock(), "detected": identify_equipment({})}
                                   for port in (1, 6, 7, 8)})
         GUI.refresh_port_labels(gui)
         for port, expected in ((1, "Fan"), (6, "Fan"), (7, "Humidifier"), (8, "Exhaust Fan")):
-            gui.port_controls[port]["frame"].configure.assert_called_once_with(
-                text=f"Device {port} ({expected})")
+            gui.port_controls[port]["row"].set_equipment.assert_called_once_with(
+                f"Device {port}", expected)
         save_port_preferences(saved, "large", 7, "Mist", None)
         GUI.refresh_port_labels(gui)
-        gui.port_controls[7]["frame"].configure.assert_called_with(text="Mist (Unknown)")
+        gui.port_controls[7]["row"].set_equipment.assert_called_with("Mist", "Unknown")
         self.assertNotIn("large_7", saved["port_types"])
         self.assertEqual(saved["port_types"]["other_7"], "fan")
         self.assertFalse(gui.client.mock_calls)

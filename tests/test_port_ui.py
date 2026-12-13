@@ -21,17 +21,17 @@ class PortFormTests(unittest.TestCase):
         root = tk.Tk()
         root.withdraw()
         self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
         gui = GUI.__new__(GUI)
         gui.root = root
         gui.auto_refresh_active = False
-        gui.timer_end_ts = gui.timer_label = None
+        gui.timer_after_id = gui.timer_end_ts = gui.timer_label = None
         gui.client = Mock()
         gui.automation = None
         gui.chart_window = None
         gui.port_update_locks = {}
         gui.client.get_port_settings.return_value = {}
         gui.log = gui._update_tray_title = Mock()
-        gui.get_logo_path = lambda: ""
         gui.scheduler = Mock(running=True, read_only=False, paused={})
         gui.scheduler.get_all_actions.return_value = []
         gui.port_controls = {}
@@ -74,7 +74,7 @@ class PortFormTests(unittest.TestCase):
         root = gui.root
         self.assertEqual(list(gui.port_controls), [1, 6, 7, 8])
         self.assertTrue(gui.inside_temp_label.cget("text").startswith("79.74"))
-        self.assertIn("Unknown", gui.port_controls[7]["frame"].cget("text"))
+        self.assertIn("Unknown", gui.port_controls[7]["row"].title.cget("text"))
 
         gui.show_rename_ports()
         dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
@@ -85,8 +85,8 @@ class PortFormTests(unittest.TestCase):
             combo.set(label)
         with patch("simple_gui_enhanced.Config.save"):
             next(w for w in descendants(dialog) if isinstance(w, ttk.Button)).invoke()
-        self.assertIn("Humidifier", gui.port_controls[7]["frame"].cget("text"))
-        self.assertIn("Exhaust Fan", gui.port_controls[8]["frame"].cget("text"))
+        self.assertIn("Humidifier", gui.port_controls[7]["row"].title.cget("text"))
+        self.assertIn("Exhaust Fan", gui.port_controls[8]["row"].title.cget("text"))
 
         gui.show_scheduler_window()
         win = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
@@ -103,3 +103,174 @@ class PortFormTests(unittest.TestCase):
         choices[0].event_generate("<<ComboboxSelected>>")
         self.assertEqual(len(choices[1].cget("values")), 2)
         gui.client.set_device_port.assert_not_called()
+
+    def test_card_history_uses_only_fresh_samples_from_selected_controller(self):
+        gui = self.gui
+        temp = gui.dashboard.cards["temp"]
+        self.assertEqual(list(temp.samples), [79.74])
+        gui.refresh_sensors()
+        gui.apply_inventory([], gui.client)
+        gui.apply_inventory(gui.devices, Mock())
+        self.assertEqual(list(temp.samples), [79.74])
+        info = gui.selected_device["deviceInfo"]
+        info.update(sensors=[{"sensorType": 0, "sensorData": 7743}])
+        gui.apply_inventory(gui.devices, gui.client)
+        self.assertIn("probe", temp.source["text"])
+        self.assertIn("79.74", temp.secondary["text"])
+        info.update(sensors=[], temperatureF=None)
+        gui.apply_inventory(gui.devices, gui.client)
+        self.assertEqual(list(temp.samples), [79.74, 77.43, None])
+        self.assertEqual(temp.value["text"], "--")
+        self.assertEqual(temp.secondary["text"], "")
+        gui.dashboard.select_device(list(gui.device_choices)[1])
+        self.assertEqual(list(temp.samples), [None])
+        self.assertEqual(gui.dashboard.count["text"], "1 of 2 ports")
+        self.assertEqual(gui.selected_device["devId"], "other")
+        gui.scheduler.prepare_manual.assert_not_called()
+
+    def test_ranges_and_alert_settings_are_independent(self):
+        gui = self.gui
+        card = gui.dashboard.cards["vpd"]
+        self.assertEqual(card.badge["text"].strip(), "High")
+        with patch("simple_gui_enhanced.Config.save"):
+            gui.dashboard.alerts.invoke()
+        self.assertEqual(gui.alert_indicator["text"], "")
+        self.assertEqual(card.badge["text"].strip(), "High")
+        gui.config["vpd_green_max"] = 2
+        gui.update_legend()
+        self.assertEqual(card.badge["text"], "")
+        gui.show_range_legend()
+        self.assertTrue(gui.legend_frame.winfo_exists())
+
+    def test_power_and_level_controls_wait_for_confirmed_speeds(self):
+        gui = self.gui
+        gui.set_port_speed = Mock()
+        row = gui.port_controls[1]["row"]
+        row.plus.invoke()
+        gui.set_port_speed.assert_not_called()
+        row.minus.invoke()
+        gui.set_port_speed.assert_called_once_with(1, 9)
+        self.assertEqual(row.speed, 10)
+        gui.display_speed(1, 9)
+        row.switch.invoke()
+        gui.set_port_speed.assert_called_with(1, 0)
+        gui.client.get_port_settings.return_value = {"atType": 1, "onSelfSpead": 9}
+        gui.update_port_display(1)
+        self.assertFalse(row.switch.active)
+        row.switch.invoke()
+        gui.set_port_speed.assert_called_with(1, 9)
+        gui.check_and_update_port_speeds()
+        self.assertEqual(row.speed, 10)
+        self.assertTrue(row.switch.active)
+
+    def test_read_only_paused_pending_and_offline_disable_all_inputs(self):
+        gui = self.gui
+        gui.set_port_speed = Mock()
+        row = gui.port_controls[6]["row"]
+
+        def assert_blocked():
+            gui.refresh_write_controls()
+            for button in (row.plus, row.minus, row.number, row.switch):
+                self.assertFalse(button.enabled)
+                button.invoke()
+            row.request(3)
+            gui.set_port_speed.assert_not_called()
+
+        gui.scheduler.read_only = True
+        assert_blocked()
+        gui.scheduler.read_only = False
+        gui.scheduler.paused["large"] = "failure"
+        assert_blocked()
+        gui.scheduler.paused.clear()
+        gui.port_update_locks[("large", 6)] = 123
+        assert_blocked()
+        self.assertTrue(gui.port_controls[1]["row"].enabled)
+        gui.selected_device["deviceInfo"]["ports"][1]["speak"] = 3
+        gui.check_and_update_port_speeds()
+        self.assertEqual(row.speed, 6)
+        gui.port_update_locks.clear()
+        gui.selected_device["deviceInfo"]["online"] = 0
+        assert_blocked()
+        gui.selected_device["deviceInfo"]["online"] = 1
+        gui.apply_inventory(gui.devices, gui.client)
+        self.assertTrue(row.enabled)
+        self.assertEqual(row.speed, 3)
+
+    def test_refresh_rate_changes_replace_prior_poll_job(self):
+        gui = self.gui
+        with patch("simple_gui_enhanced.Config.save"), patch("simple_gui_enhanced.threading.Thread"):
+            gui.set_refresh_rate(2)
+            first = gui.refresh_job
+            gui.set_refresh_rate(10)
+            self.assertNotIn(first, gui.root.tk.call("after", "info"))
+            self.assertIn("10s", gui.dashboard.auto.text)
+            self.assertEqual(gui.config["refresh_interval_ms"], 10000)
+            gui.set_refresh_rate(0)
+            self.assertIsNone(gui.refresh_job)
+            self.assertIn("off", gui.dashboard.auto.text)
+
+    def test_timer_button_tracks_start_and_cancel(self):
+        gui = self.gui
+        with patch("simple_gui_enhanced.messagebox.showinfo"):
+            gui.start_timer_minutes(5)
+            self.assertIn(":", gui.dashboard.timer.text)
+            gui.dashboard.timer.invoke()
+            self.assertIsNone(gui.timer_end_ts)
+            self.assertEqual(gui.dashboard.timer.text, "Set timer")
+
+    def test_resizing_and_bar_clicks_with_eight_connected_ports(self):
+        gui = self.gui
+        root = gui.root
+        root.attributes("-alpha", 0)
+        root.geometry("820x660")
+        root.deiconify()
+        root.update()
+        view = gui.dashboard
+        self.assertFalse(view.scroll.winfo_ismapped())
+        gui.apply_inventory([controller(8, dict.fromkeys(range(1, 9), 6))], gui.client)
+        root.update()
+        self.assertTrue(view.scroll.winfo_ismapped())
+        gui.set_port_speed = Mock()
+        row = gui.port_controls[1]["row"]
+        row.bars.event_generate("<Button-1>", x=row.bars.winfo_width()-1, y=15)
+        gui.set_port_speed.assert_called_once_with(1, 10)
+        for size in ["820x660", "1250x900"]:
+            root.geometry(size)
+            root.update()
+            self.assertLess(view.cards["temp"].winfo_x(), view.cards["humidity"].winfo_x())
+            self.assertLessEqual(view.table.winfo_y()+view.table.winfo_height(), view.timer.winfo_y())
+            self.assertLessEqual(row.bars.winfo_x()+row.bars.winfo_width(), row.minus.winfo_x())
+        gui.apply_inventory([controller(8, {})], gui.client)
+        root.update()
+        self.assertFalse(view.scroll.winfo_ismapped())
+        self.assertTrue(view.empty.winfo_ismapped())
+
+    def test_level_command_is_reserved_and_uses_the_original_controller(self):
+        gui = self.gui
+        gui.controller = Mock()
+        row = gui.port_controls[7]["row"]
+        gui.scheduler.prepare_manual.side_effect = lambda device, port, run: run
+        with patch("simple_gui_enhanced.threading.Thread") as worker:
+            row.plus.invoke()
+            row.plus.invoke()
+            worker.assert_called_once()
+            self.assertTrue(row.pending)
+            self.assertFalse(row.enabled)
+            gui.dashboard.select_device(list(gui.device_choices)[1])
+            with patch.object(gui.root, "after", side_effect=lambda ms, fn: fn()):
+                worker.call_args.kwargs["target"]()
+        gui.controller.set_manual_speed.assert_called_once_with("large", 7, 7)
+        self.assertEqual(gui.port_update_locks, {})
+        self.assertEqual(gui.port_controls[1]["row"].speed, 4)
+
+    def test_explicit_light_theme_and_logo_fallback(self):
+        from dashboard_art import LIGHT
+
+        gui = self.gui
+        gui.dashboard.destroy()
+        gui.config["dark_mode"] = False
+        gui.get_logo_path = lambda: ""
+        gui.create_main_interface()
+        self.assertEqual(gui.dashboard["bg"], LIGHT["bg"])
+        self.assertEqual(gui.dashboard.logo["text"], "Smokology")
+        self.assertEqual(gui.dashboard.cards["temp"].value["fg"], LIGHT["text"])

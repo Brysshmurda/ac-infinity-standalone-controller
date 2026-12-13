@@ -28,7 +28,7 @@ class Config:
                 return data
         return {
             'port_labels': {},
-            'dark_mode': False,
+            'dark_mode': True,
             'auto_refresh': True,
             'refresh_interval_ms': 5000,
             'start_minimized': False,
