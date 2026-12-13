@@ -2,3 +2,5 @@ requests==2.31.0
 Pillow==10.1.0
 pystray==0.19.5
 win10toast==0.9
+pywin32==312
+setuptools==80.9.0  # win10toast imports pkg_resources

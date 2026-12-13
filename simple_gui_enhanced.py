@@ -8,6 +8,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
 from tkinter.scrolledtext import ScrolledText
 import threading
+from queue import Empty
 import json
 import os
 from datetime import datetime
@@ -16,7 +17,15 @@ from ac_infinity_client import ACInfinityClient
 from device_manager import DeviceController, SensorMonitor
 from instance_manager import SingleInstanceManager
 from notification_manager import NotificationManager
-from scheduler import Scheduler, ScheduleAction, ScheduleFrequency
+from scheduler import Scheduler
+from config import Config
+from chart_views import ChartViews
+from schedule_view import ScheduleView
+from automation import Automation
+from ports import device_choices, online_ports
+from readings import decode_readings
+from device_type_manager import EQUIPMENT, identify_equipment, save_port_preferences
+from cloud_policy import CommandCancelled
 import pystray
 from PIL import Image, ImageDraw
 import winreg
@@ -28,59 +37,7 @@ except ImportError:
     ToastNotifier = None
 
 
-class Config:
-    """Configuration management."""
-    CONFIG_FILE = "ac_infinity_config.json"
-    
-    @staticmethod
-    def load():
-        """Load configuration from file."""
-        if os.path.exists(Config.CONFIG_FILE):
-            try:
-                with open(Config.CONFIG_FILE, 'r') as f:
-                    return json.load(f)
-            except:
-                pass
-        return {
-            'port_labels': {},
-            'dark_mode': False,
-            'auto_refresh': True,
-            'refresh_interval_ms': 5000,
-            'start_minimized': False,
-            'window_geometry': None,
-            'temp_alert_low': 65,
-            'temp_alert_high': 85,
-            'humidity_alert_low': 40,
-            'humidity_alert_high': 70,
-            'alerts_enabled': True,
-            # Temperature color ranges (F)
-            'temp_green_min': 70,
-            'temp_green_max': 80,
-            'temp_yellow_min': 65,
-            'temp_yellow_max': 85,
-            # Humidity color ranges (%)
-            'humidity_green_min': 50,
-            'humidity_green_max': 65,
-            'humidity_yellow_min': 40,
-            'humidity_yellow_max': 75,
-            # VPD color ranges (kPa)
-            'vpd_green_min': 0.8,
-            'vpd_green_max': 1.2,
-            'vpd_yellow_min': 0.6,
-            'vpd_yellow_max': 1.5
-        }
-    
-    @staticmethod
-    def save(config):
-        """Save configuration to file."""
-        try:
-            with open(Config.CONFIG_FILE, 'w') as f:
-                json.dump(config, f, indent=2)
-        except Exception as e:
-            print(f"Error saving config: {e}")
-
-
-class SimplifiedACInfinityGUI:
+class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     """Simplified GUI for AC Infinity device control."""
     
     def __init__(self, root):
@@ -106,7 +63,6 @@ class SimplifiedACInfinityGUI:
         self.port_controls = {}
         self.last_port_speeds = {}
         self.pending_updates = {}
-        self.last_api_request = {}
         self.port_update_locks = {}  # Track which ports are being updated (prevent auto-refresh overwrite)
         self.auto_refresh_active = False
         self.tray_icon = None
@@ -117,6 +73,7 @@ class SimplifiedACInfinityGUI:
         # Initialize managers for new features
         self.notification_manager = NotificationManager("notification_log.json")
         self.scheduler = Scheduler("schedules.json")
+        self.automation = None
         self.instance_manager = SingleInstanceManager("AC_Infinity_Controller")
         self.last_closed_notification_ids = []  # Track recently closed notifications
         self.last_alert_time = 0  # Timestamp of last alert notification
@@ -189,13 +146,14 @@ class SimplifiedACInfinityGUI:
         
         # Handle window close
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.root.after(500, self.process_schedule_events)
         # Start 30s sampler for history
         self.root.after(30000, self.sample_history)
         # Start 1s timer tick updater
         self.root.after(1000, self._timer_tick)
         
         # Check for saved credentials and auto-login
-        if self.config.get('remember_me', False) and self.config.get('saved_email') and self.config.get('saved_password'):
+        if self.config.get('remember_me', False) and self.config.get('saved_email') and self.config.get('protected_password'):
             self.attempt_auto_login()
         else:
             self.create_login_screen()
@@ -204,7 +162,7 @@ class SimplifiedACInfinityGUI:
         """Attempt automatic login with saved credentials."""
         try:
             email = self.config.get('saved_email')
-            password = self.config.get('saved_password')
+            password = Config.password(self.config)
             
             self.client = ACInfinityClient(email, password)
             self.client.login()
@@ -230,9 +188,7 @@ class SimplifiedACInfinityGUI:
         except Exception as e:
             self.log(f"Auto-login failed: {e}")
             # Clear invalid credentials and show login screen
-            self.config.pop('saved_email', None)
-            self.config.pop('saved_password', None)
-            self.config['remember_me'] = False
+            Config.forget(self.config)
             Config.save(self.config)
             self.create_login_screen()
 
@@ -474,539 +430,6 @@ class SimplifiedACInfinityGUI:
         
         win.after(5000, auto_refresh)
 
-    def show_scheduler_window(self):
-        """Show automation scheduler window."""
-        win = tk.Toplevel(self.root)
-        win.title("Automation Scheduler")
-        win.geometry("1000x600")
-        
-        # Header
-        header_frame = ttk.Frame(win)
-        header_frame.pack(fill=tk.X, padx=10, pady=10)
-        ttk.Label(header_frame, text="Scheduled Actions", 
-                 font=("Arial", 14, "bold")).pack(side=tk.LEFT)
-        
-        # Buttons
-        btn_frame = ttk.Frame(header_frame)
-        btn_frame.pack(side=tk.RIGHT)
-        
-        def refresh_list():
-            """Refresh the scheduler list."""
-            tree.delete(*tree.get_children())
-            for action in self.scheduler.get_all_actions():
-                status = "✓ Enabled" if action.enabled else "✗ Disabled"
-                tree.insert('', 'end', values=(
-                    action.action_id[:8],
-                    action.description or f"Port {action.port}",
-                    action.action_type.replace('_', ' ').title(),
-                    f"{action.frequency.value.title()}",
-                    action.trigger_value or "N/A",
-                    status
-                ))
-        
-        def add_action():
-            """Open dialog to add new scheduled action."""
-            dialog = tk.Toplevel(win)
-            dialog.title("Add Scheduled Action")
-            dialog.geometry("500x550")
-            
-            frame = ttk.Frame(dialog, padding="20")
-            frame.pack(fill=tk.BOTH, expand=True)
-            
-            # Description
-            ttk.Label(frame, text="Description:", font=("Arial", 10, "bold")).grid(row=0, column=0, sticky=tk.W, pady=5)
-            desc_var = tk.StringVar()
-            ttk.Entry(frame, textvariable=desc_var, width=40).grid(row=0, column=1, sticky=tk.EW, pady=5)
-            
-            # Device & Port
-            ttk.Label(frame, text="Device:", font=("Arial", 10, "bold")).grid(row=1, column=0, sticky=tk.W, pady=5)
-            device_names = [d.get('devName', f"Device {i+1}") for i, d in enumerate(self.devices)]
-            device_var = tk.StringVar(value=device_names[0] if device_names else "")
-            device_combo = ttk.Combobox(frame, textvariable=device_var, values=device_names, state="readonly", width=37)
-            device_combo.grid(row=1, column=1, sticky=tk.EW, pady=5)
-            
-            ttk.Label(frame, text="Port:", font=("Arial", 10, "bold")).grid(row=2, column=0, sticky=tk.W, pady=5)
-            port_var = tk.IntVar(value=1)
-            port_spin = ttk.Spinbox(frame, from_=1, to=4, textvariable=port_var, width=10)
-            port_spin.grid(row=2, column=1, sticky=tk.W, pady=5)
-            
-            # Action
-            ttk.Label(frame, text="Action:", font=("Arial", 10, "bold")).grid(row=3, column=0, sticky=tk.W, pady=5)
-            action_var = tk.StringVar(value="turn_on")
-            action_combo = ttk.Combobox(frame, textvariable=action_var, 
-                                        values=["turn_on", "turn_off", "set_speed"], 
-                                        state="readonly", width=37)
-            action_combo.grid(row=3, column=1, sticky=tk.EW, pady=5)
-            
-            # Speed (for set_speed)
-            ttk.Label(frame, text="Speed (0-10):", font=("Arial", 10, "bold")).grid(row=4, column=0, sticky=tk.W, pady=5)
-            speed_var = tk.IntVar(value=5)
-            speed_spin = ttk.Spinbox(frame, from_=0, to=10, textvariable=speed_var, width=10)
-            speed_spin.grid(row=4, column=1, sticky=tk.W, pady=5)
-            
-            # Trigger Type
-            ttk.Label(frame, text="Trigger Type:", font=("Arial", 10, "bold")).grid(row=5, column=0, sticky=tk.W, pady=5)
-            trigger_var = tk.StringVar(value="time")
-            trigger_combo = ttk.Combobox(frame, textvariable=trigger_var, 
-                                        values=["time", "range"], state="readonly", width=37)
-            trigger_combo.grid(row=5, column=1, sticky=tk.EW, pady=5)
-            
-            # Trigger Value
-            ttk.Label(frame, text="Trigger (HH:MM:SS or HH:MM-HH:MM):", font=("Arial", 10, "bold")).grid(row=6, column=0, sticky=tk.W, pady=5)
-            trigger_value_var = tk.StringVar(value="12:00:00")
-            ttk.Entry(frame, textvariable=trigger_value_var, width=40).grid(row=6, column=1, sticky=tk.EW, pady=5)
-            
-            # Frequency
-            ttk.Label(frame, text="Frequency:", font=("Arial", 10, "bold")).grid(row=7, column=0, sticky=tk.W, pady=5)
-            freq_var = tk.StringVar(value="daily")
-            freq_combo = ttk.Combobox(frame, textvariable=freq_var, 
-                                      values=["once", "daily", "weekly", "monthly"], 
-                                      state="readonly", width=37)
-            freq_combo.grid(row=7, column=1, sticky=tk.EW, pady=5)
-            
-            ttk.Frame(frame).grid(row=8)  # Spacer
-            
-            def save_action():
-                try:
-                    import uuid
-                    # Find device ID from name
-                    device_id = None
-                    for device in self.devices:
-                        if device.get('devName', '') == device_var.get():
-                            device_id = device.get('devId')
-                            break
-                    
-                    if not device_id:
-                        messagebox.showerror("Error", "Please select a device")
-                        return
-                    
-                    action = ScheduleAction(
-                        action_id=str(uuid.uuid4())[:8],
-                        device_id=device_id,
-                        port=port_var.get(),
-                        action_type=action_var.get(),
-                        action_value=speed_var.get() if action_var.get() == "set_speed" else None,
-                        trigger_type=trigger_var.get(),
-                        trigger_value=trigger_value_var.get(),
-                        frequency=ScheduleFrequency(freq_var.get()),
-                        enabled=True,
-                        description=desc_var.get()
-                    )
-                    
-                    # Register callback to execute action
-                    def execute_callback(act):
-                        """Execute the scheduled action."""
-                        try:
-                            if act.action_type == "turn_on":
-                                self.controller.turn_on_port(act.device_id, act.port)
-                                self.send_toast("Scheduled Action", f"Port {act.port} turned ON", "info")
-                            elif act.action_type == "turn_off":
-                                self.controller.turn_off_port(act.device_id, act.port)
-                                self.send_toast("Scheduled Action", f"Port {act.port} turned OFF", "info")
-                            elif act.action_type == "set_speed":
-                                self.controller.set_speed_gradual(act.device_id, act.port, act.action_value or 5)
-                                self.send_toast("Scheduled Action", f"Port {act.port} speed set to {act.action_value}", "info")
-                            self.refresh_sensors()
-                        except Exception as e:
-                            self.send_toast("Scheduled Action Error", f"Failed: {str(e)}", "error")
-                    
-                    self.scheduler.add_action(action, execute_callback)
-                    messagebox.showinfo("Success", "Scheduled action added!")
-                    dialog.destroy()
-                    refresh_list()
-                except Exception as e:
-                    messagebox.showerror("Error", f"Failed to add action: {str(e)}")
-            
-            ttk.Button(frame, text="Save Action", command=save_action).grid(row=9, column=0, columnspan=2, pady=20)
-        
-        def delete_action():
-            """Delete selected action."""
-            selected = tree.selection()
-            if not selected:
-                messagebox.showwarning("Warning", "Please select an action to delete")
-                return
-            
-            action_id = tree.item(selected[0])['values'][0]
-            if messagebox.askyesno("Confirm", f"Delete action {action_id}?"):
-                self.scheduler.remove_action(action_id)
-                refresh_list()
-        
-        def toggle_action():
-            """Enable/disable selected action."""
-            selected = tree.selection()
-            if not selected:
-                messagebox.showwarning("Warning", "Please select an action")
-                return
-            
-            action_id = tree.item(selected[0])['values'][0]
-            action = self.scheduler.get_action(action_id)
-            if action:
-                if action.enabled:
-                    self.scheduler.disable_action(action_id)
-                else:
-                    self.scheduler.enable_action(action_id)
-                refresh_list()
-        
-        ttk.Button(btn_frame, text="➕ Add Action", command=add_action).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="🗑️ Delete", command=delete_action).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="⏸️ Toggle", command=toggle_action).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="🔄 Refresh", command=refresh_list).pack(side=tk.LEFT, padx=5)
-        
-        # Treeview for actions
-        columns = ('ID', 'Description', 'Action', 'Frequency', 'Trigger', 'Status')
-        tree = ttk.Treeview(win, columns=columns, show='headings', height=20)
-        
-        tree.column('ID', width=60, minwidth=60)
-        tree.column('Description', width=200, minwidth=150)
-        tree.column('Action', width=100, minwidth=80)
-        tree.column('Frequency', width=100, minwidth=80)
-        tree.column('Trigger', width=150, minwidth=120)
-        tree.column('Status', width=100, minwidth=80)
-        
-        tree.heading('ID', text='ID')
-        tree.heading('Description', text='Description')
-        tree.heading('Action', text='Action')
-        tree.heading('Frequency', text='Frequency')
-        tree.heading('Trigger', text='Trigger')
-        tree.heading('Status', text='Status')
-        
-        # Scrollbar
-        scrollbar = ttk.Scrollbar(win, orient='vertical', command=tree.yview)
-        tree.configure(yscroll=scrollbar.set)
-        
-        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=10, pady=10)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y, pady=10)
-        
-        # Initial load
-        refresh_list()
-        
-        # Start scheduler if not already running
-        if not self.scheduler.running:
-            self.scheduler.start()
-
-    # -----------------
-    # History & Chart
-    # -----------------
-    def sample_history(self):
-        import time
-        now = time.time()
-        # Append sample if values available
-        if self.latest_inside_temp is not None and self.latest_inside_humidity is not None:
-            self.history['timestamps'].append(now)
-            self.history['inside_temp'].append(self.latest_inside_temp)
-            self.history['inside_humidity'].append(self.latest_inside_humidity)
-            self.history['inside_vpd'].append(self.latest_inside_vpd if self.latest_inside_vpd is not None else float('nan'))
-            # Prune older than 12 hours (43200 seconds)
-            cutoff = now - 43200
-            while self.history['timestamps'] and self.history['timestamps'][0] < cutoff:
-                for k in ['timestamps', 'inside_temp', 'inside_humidity', 'inside_vpd']:
-                    self.history[k].pop(0)
-        # Redraw chart if open
-        try:
-            if self.chart_window and self.chart_canvas:
-                self.draw_chart()
-            if self.vpd_chart_window and self.vpd_chart_canvas:
-                self.draw_vpd_chart()
-        except Exception:
-            pass
-        # Reschedule next sample (30 seconds)
-        self.root.after(30000, self.sample_history)
-
-    def open_live_chart(self):
-        if self.chart_window and tk.Toplevel.winfo_exists(self.chart_window):
-            self.chart_window.lift()
-            return
-        win = tk.Toplevel(self.root)
-        win.title("Live Chart – Inside Temp/Humidity/VPD (12h)")
-        win.geometry("1100x500")
-        controls = ttk.Frame(win)
-        controls.pack(fill=tk.X, padx=10, pady=(10, 0))
-        # Time window controls
-        ttk.Label(controls, text="Window:").pack(side=tk.LEFT)
-        self.chart_time_var = tk.IntVar(value=int(self.chart_window_sec))
-        def set_window(sec):
-            self.chart_window_sec = int(sec)
-            self.chart_offset_sec = 0
-            self.chart_time_var.set(int(sec))
-            self.draw_chart()
-        for label, sec in [("30m", 1800), ("2h", 7200), ("6h", 21600), ("12h", 43200)]:
-            ttk.Radiobutton(controls, text=label, value=sec, variable=self.chart_time_var,
-                            command=lambda s=sec: set_window(s)).pack(side=tk.LEFT, padx=4)
-        # Series toggles
-        ttk.Label(controls, text="   Series:").pack(side=tk.LEFT, padx=(10, 0))
-        self.chart_temp_var = tk.BooleanVar(value=self.chart_show_temp)
-        self.chart_hum_var = tk.BooleanVar(value=self.chart_show_humidity)
-        self.chart_vpd_var = tk.BooleanVar(value=self.chart_show_vpd)
-        def on_toggle():
-            self.chart_show_temp = bool(self.chart_temp_var.get())
-            self.chart_show_humidity = bool(self.chart_hum_var.get())
-            self.chart_show_vpd = bool(self.chart_vpd_var.get())
-            self.draw_chart()
-        ttk.Checkbutton(controls, text="Temp", variable=self.chart_temp_var, command=on_toggle).pack(side=tk.LEFT, padx=2)
-        ttk.Checkbutton(controls, text="Humidity", variable=self.chart_hum_var, command=on_toggle).pack(side=tk.LEFT, padx=2)
-        ttk.Checkbutton(controls, text="VPD", variable=self.chart_vpd_var, command=on_toggle).pack(side=tk.LEFT, padx=2)
-
-        canvas = tk.Canvas(win, width=1060, height=400, bg='white', highlightthickness=1, highlightbackground='#cccccc')
-        canvas.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
-        self.chart_window = win
-        self.chart_canvas = canvas
-        # Mouse interactions for zoom/pan
-        canvas.bind("<MouseWheel>", self.on_chart_zoom)
-        canvas.bind("<ButtonPress-1>", self.on_chart_pan_start)
-        canvas.bind("<B1-Motion>", self.on_chart_pan_move)
-        canvas.bind("<Double-Button-1>", self.on_chart_reset_view)
-        # Draw once on open after window is shown
-        win.update_idletasks()
-        self.draw_chart()
-
-    def open_vpd_chart(self):
-        if self.vpd_chart_window and tk.Toplevel.winfo_exists(self.vpd_chart_window):
-            self.vpd_chart_window.lift()
-            return
-        win = tk.Toplevel(self.root)
-        win.title("Live Chart – VPD (12h, 0–10 kPa)")
-        win.geometry("1100x500")
-        controls = ttk.Frame(win)
-        controls.pack(fill=tk.X, padx=10, pady=(10, 0))
-        ttk.Label(controls, text="Window:").pack(side=tk.LEFT)
-        self.vpd_time_var = tk.IntVar(value=int(self.vpd_chart_window_sec))
-        def set_window(sec):
-            self.vpd_chart_window_sec = int(sec)
-            self.vpd_chart_offset_sec = 0
-            self.vpd_time_var.set(int(sec))
-            self.draw_vpd_chart()
-        for label, sec in [("30m", 1800), ("2h", 7200), ("6h", 21600), ("12h", 43200)]:
-            ttk.Radiobutton(controls, text=label, value=sec, variable=self.vpd_time_var,
-                            command=lambda s=sec: set_window(s)).pack(side=tk.LEFT, padx=4)
-
-        canvas = tk.Canvas(win, width=1060, height=400, bg='white', highlightthickness=1, highlightbackground='#cccccc')
-        canvas.pack(padx=10, pady=10, fill=tk.BOTH, expand=True)
-        self.vpd_chart_window = win
-        self.vpd_chart_canvas = canvas
-        canvas.bind("<MouseWheel>", self.on_vpd_zoom)
-        canvas.bind("<ButtonPress-1>", self.on_vpd_pan_start)
-        canvas.bind("<B1-Motion>", self.on_vpd_pan_move)
-        canvas.bind("<Double-Button-1>", self.on_vpd_reset_view)
-        win.update_idletasks()
-        self.draw_vpd_chart()
-
-    def draw_chart(self):
-        import math
-        if not (self.chart_window and self.chart_canvas):
-            return
-        c = self.chart_canvas
-        c.delete('all')
-        c.update_idletasks()
-        w = max(c.winfo_width(), 1060)
-        h = max(c.winfo_height(), 400)
-        pad_left, pad_right, pad_top, pad_bottom = 60, 20, 20, 40
-        plot_w = max(10, w - pad_left - pad_right)
-        plot_h = max(10, h - pad_top - pad_bottom)
-        self.chart_seconds_per_pixel = max(1e-6, self.chart_window_sec / max(plot_w, 1))
-        # Axes
-        c.create_rectangle(pad_left, pad_top, pad_left + plot_w, pad_top + plot_h, outline='#333333', width=2)
-        ts = self.history['timestamps']
-        if not ts:
-            c.create_text(w/2, h/2, text='No data yet. Sampling every 30 seconds…', fill='#333333', font=('Arial', 14))
-            return
-        now = max(ts[-1], __import__('time').time())
-        xmin = now - float(self.chart_window_sec) + self.chart_offset_sec
-        xmax = now + self.chart_offset_sec
-        # Build visible indices
-        start_idx = 0
-        while start_idx < len(ts) and ts[start_idx] < xmin:
-            start_idx += 1
-        xdata = ts[start_idx:]
-        tdata = self.history['inside_temp'][start_idx:]
-        hdata = self.history['inside_humidity'][start_idx:]
-        vdata = self.history['inside_vpd'][start_idx:]
-        # Primary Y range for temp/humidity (fixed 0–100 for clarity)
-        primary_ymin, primary_ymax = 0, 100
-        # Secondary Y range for VPD (fixed 0–10 kPa)
-        vpd_ymin, vpd_ymax = 0.0, 10.0
-        # Helpers
-        def x_to_px(x):
-            if xmax == xmin:
-                return pad_left
-            return pad_left + plot_w * (x - xmin) / (xmax - xmin)
-        def y_to_px_primary(y):
-            return pad_top + plot_h - plot_h * (y - primary_ymin) / (primary_ymax - primary_ymin)
-        def y_to_px_vpd(y):
-            return pad_top + plot_h - plot_h * (y - vpd_ymin) / (vpd_ymax - vpd_ymin)
-        # Grid lines (4 vertical, 4 horizontal)
-        for i in range(5):
-            gx = pad_left + i * (plot_w / 4)
-            c.create_line(gx, pad_top, gx, pad_top + plot_h, fill='#e0e0e0', width=1)
-            # Time tick labels aligned to current view
-            t_at = xmin + (xmax - xmin) * i / 4.0
-            try:
-                txt = __import__('time').strftime('%H:%M', __import__('time').localtime(t_at))
-            except Exception:
-                txt = str(int(t_at))
-            c.create_text(gx, pad_top + plot_h + 15, text=txt, fill='#333333', font=('Arial', 9))
-        for i in range(5):
-            gy = pad_top + i * (plot_h / 4)
-            c.create_line(pad_left, gy, pad_left + plot_w, gy, fill='#e0e0e0', width=1)
-            # Primary (left) labels every 25 units from 100 to 0
-            y_val = primary_ymin + (primary_ymax - primary_ymin) * (4 - i) / 4
-            c.create_text(pad_left - 5, gy, anchor='e', text=f'{y_val:.0f}', fill='#333333', font=('Arial', 9))
-            # Secondary (right) labels for VPD 0–10
-            vpd_val = vpd_ymin + (vpd_ymax - vpd_ymin) * (4 - i) / 4
-            c.create_text(pad_left + plot_w + 5, gy, anchor='w', text=f'{vpd_val:.1f} kPa', fill='#1B9E3E', font=('Arial', 9))
-        # Draw series
-        def draw_series(data, color):
-            pts = []
-            for xi, yi in zip(xdata, data):
-                if yi != yi:  # NaN
-                    continue
-                pts.extend([x_to_px(xi), y_to_px_primary(yi)])
-            if len(pts) >= 4:
-                c.create_line(*pts, fill=color, width=2)
-        if self.chart_show_temp:
-            draw_series(tdata, '#FF6B35')     # Temp: orange
-        if self.chart_show_humidity:
-            draw_series(hdata, '#004E89')     # Humidity: blue
-        if self.chart_show_vpd:
-            pts = []
-            for xi, yi in zip(xdata, vdata):
-                if yi != yi:
-                    continue
-                pts.extend([x_to_px(xi), y_to_px_vpd(yi)])
-            if len(pts) >= 4:
-                c.create_line(*pts, fill='#1B9E3E', width=2)
-        # X-axis label
-        c.create_text(w/2, h - 10, text='Time (visible window) →', fill='#333333', font=('Arial', 10))
-        # Y-axis label
-        c.create_text(10, h/2, text='Temp/Humidity', fill='#333333', font=('Arial', 10), angle=90)
-        c.create_text(w - 10, h/2, text='VPD (kPa)', fill='#1B9E3E', font=('Arial', 10), angle=270)
-        # Legend
-        c.create_rectangle(w - 230, pad_top + 5, w - 20, pad_top + 70, fill='white', outline='#333333', width=2)
-        c.create_line(w - 215, pad_top + 20, w - 190, pad_top + 20, fill='#FF6B35', width=3)
-        c.create_text(w - 180, pad_top + 20, anchor='w', text='Temp (°F)', fill='#333333', font=('Arial', 10, 'bold'))
-        c.create_line(w - 215, pad_top + 40, w - 190, pad_top + 40, fill='#004E89', width=3)
-        c.create_text(w - 180, pad_top + 40, anchor='w', text='Humidity (%)', fill='#333333', font=('Arial', 10, 'bold'))
-        c.create_line(w - 215, pad_top + 60, w - 190, pad_top + 60, fill='#1B9E3E', width=3)
-        c.create_text(w - 180, pad_top + 60, anchor='w', text='VPD (kPa)', fill='#333333', font=('Arial', 10, 'bold'))
-
-    def draw_vpd_chart(self):
-        if not (self.vpd_chart_window and self.vpd_chart_canvas):
-            return
-        import math, time as _time
-        c = self.vpd_chart_canvas
-        c.delete('all')
-        c.update_idletasks()
-        w = max(c.winfo_width(), 1060)
-        h = max(c.winfo_height(), 400)
-        pad_left, pad_right, pad_top, pad_bottom = 60, 20, 20, 40
-        plot_w = max(10, w - pad_left - pad_right)
-        plot_h = max(10, h - pad_top - pad_bottom)
-        self.vpd_chart_seconds_per_pixel = max(1e-6, self.vpd_chart_window_sec / max(plot_w, 1))
-        c.create_rectangle(pad_left, pad_top, pad_left + plot_w, pad_top + plot_h, outline='#333333', width=2)
-        ts = self.history['timestamps']
-        if not ts:
-            c.create_text(w/2, h/2, text='No data yet. Sampling every 30 seconds…', fill='#333333', font=('Arial', 14))
-            return
-        now = max(ts[-1], _time.time())
-        xmin = now - float(self.vpd_chart_window_sec) + self.vpd_chart_offset_sec
-        xmax = now + self.vpd_chart_offset_sec
-        start_idx = 0
-        while start_idx < len(ts) and ts[start_idx] < xmin:
-            start_idx += 1
-        xdata = ts[start_idx:]
-        vdata = self.history['inside_vpd'][start_idx:]
-        ymin, ymax = 0.0, 10.0
-        def x_to_px(x):
-            if xmax == xmin:
-                return pad_left
-            return pad_left + plot_w * (x - xmin) / (xmax - xmin)
-        def y_to_px(y):
-            return pad_top + plot_h - plot_h * (y - ymin) / (ymax - ymin)
-        # Vertical grid + time labels
-        for i in range(5):
-            gx = pad_left + i * (plot_w / 4)
-            c.create_line(gx, pad_top, gx, pad_top + plot_h, fill='#e0e0e0', width=1)
-            t_at = xmin + (xmax - xmin) * i / 4.0
-            txt = __import__('time').strftime('%H:%M', __import__('time').localtime(t_at))
-            c.create_text(gx, pad_top + plot_h + 15, text=txt, fill='#333333', font=('Arial', 9))
-        # Horizontal grid: major every 0.5 (lines), minor every 0.1 (tick marks only) to reduce clutter
-        step_major = 0.5
-        v = ymin
-        while v <= ymax + 1e-9:
-            gy = y_to_px(v)
-            c.create_line(pad_left, gy, pad_left + plot_w, gy, fill='#e2e2e2', width=1)
-            c.create_text(pad_left - 5, gy, anchor='e', text=f'{v:.1f}', fill='#333333', font=('Arial', 9))
-            v += step_major
-        # Minor ticks every 0.1 without drawing full grid lines
-        v = ymin
-        while v <= ymax + 1e-9:
-            gy = y_to_px(v)
-            c.create_line(pad_left - 4, gy, pad_left, gy, fill='#b5b5b5', width=1)
-            v += 0.1
-        # Series line
-        pts = []
-        for xi, yi in zip(xdata, vdata):
-            if yi != yi:
-                continue
-            pts.extend([x_to_px(xi), y_to_px(yi)])
-        if len(pts) >= 4:
-            c.create_line(*pts, fill='#1B9E3E', width=2)
-        # Labels
-        c.create_text(w/2, h - 10, text='Time (visible window) →', fill='#333333', font=('Arial', 10))
-        c.create_text(10, h/2, text='VPD (kPa)', fill='#333333', font=('Arial', 10), angle=90)
-        # Legend
-        c.create_rectangle(w - 160, pad_top + 5, w - 20, pad_top + 35, fill='white', outline='#333333', width=2)
-        c.create_line(w - 145, pad_top + 20, w - 120, pad_top + 20, fill='#1B9E3E', width=3)
-        c.create_text(w - 110, pad_top + 20, anchor='w', text='VPD (kPa)', fill='#333333', font=('Arial', 10, 'bold'))
-
-    def on_vpd_zoom(self, event):
-        direction = -1 if event.delta > 0 else 1
-        factor = 0.8 if direction == -1 else 1.25
-        new_win = min(86400, max(300, self.vpd_chart_window_sec * factor))
-        self.vpd_chart_window_sec = new_win
-        if hasattr(self, 'vpd_time_var'):
-            self.vpd_time_var.set(int(new_win))
-        self.draw_vpd_chart()
-
-    def on_vpd_pan_start(self, event):
-        self.vpd_chart_pan_last_x = event.x
-
-    def on_vpd_pan_move(self, event):
-        if self.vpd_chart_pan_last_x is None or self.vpd_chart_seconds_per_pixel is None:
-            return
-        dx = event.x - self.vpd_chart_pan_last_x
-        self.vpd_chart_pan_last_x = event.x
-        self.vpd_chart_offset_sec -= dx * self.vpd_chart_seconds_per_pixel
-        self.vpd_chart_offset_sec = max(-86400, min(86400, self.vpd_chart_offset_sec))
-        self.draw_vpd_chart()
-
-    def on_vpd_reset_view(self, event=None):
-        self.vpd_chart_offset_sec = 0
-        self.draw_vpd_chart()
-
-    def on_chart_zoom(self, event):
-        direction = -1 if event.delta > 0 else 1
-        factor = 0.8 if direction == -1 else 1.25
-        new_win = min(86400, max(300, self.chart_window_sec * factor))
-        self.chart_window_sec = new_win
-        self.chart_time_var.set(int(new_win))
-        self.draw_chart()
-
-    def on_chart_pan_start(self, event):
-        self.chart_pan_last_x = event.x
-
-    def on_chart_pan_move(self, event):
-        if self.chart_pan_last_x is None or self.chart_seconds_per_pixel is None:
-            return
-        dx = event.x - self.chart_pan_last_x
-        self.chart_pan_last_x = event.x
-        self.chart_offset_sec -= dx * self.chart_seconds_per_pixel
-        self.chart_offset_sec = max(-86400, min(86400, self.chart_offset_sec))
-        self.draw_chart()
-
-    def on_chart_reset_view(self, event=None):
-        self.chart_offset_sec = 0
-        self.draw_chart()
-
     def export_settings(self):
         """Export current settings to a JSON file."""
         try:
@@ -1020,7 +443,7 @@ class SimplifiedACInfinityGUI:
             if not path:
                 return
             with open(path, 'w') as f:
-                json.dump(self.config, f, indent=2)
+                json.dump(Config.portable(self.config), f, indent=2)
             messagebox.showinfo("Exported", f"Settings exported to:\n{path}")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to export settings: {e}")
@@ -1039,7 +462,8 @@ class SimplifiedACInfinityGUI:
                 if not isinstance(data, dict):
                     raise ValueError("Invalid settings file format")
             # Merge imported settings over current config
-            self.config.update(data)
+            self.config.update(Config.portable(data))
+            self.refresh_port_labels()
             Config.save(self.config)
             # Apply immediate UI updates where possible
             self.update_legend()
@@ -1134,13 +558,13 @@ class SimplifiedACInfinityGUI:
     
     def logout(self):
         """Log out and return to login screen, clearing remember me."""
-        # Stop auto-refresh
+        self.scheduler.stop(logout=True)
+        self.scheduler.default_callback = None
+        self.automation = None
         self.stop_auto_refresh()
         
         # Clear saved credentials and remember me
-        self.config.pop('saved_email', None)
-        self.config.pop('saved_password', None)
-        self.config['remember_me'] = False
+        Config.forget(self.config)
         Config.save(self.config)
         
         # Clear client
@@ -1335,9 +759,7 @@ class SimplifiedACInfinityGUI:
             pass
         # Clear credentials if Remember Me was not checked
         if not self.remember_me:
-            self.config.pop('saved_email', None)
-            self.config.pop('saved_password', None)
-            self.config['remember_me'] = False
+            Config.forget(self.config)
         Config.save(self.config)
         if self.tray_icon:
             self.tray_icon.stop()
@@ -1430,12 +852,6 @@ class SimplifiedACInfinityGUI:
         ttk.Label(login_frame, text="Password:", font=("Arial", 12)).pack(pady=5)
         password_entry = ttk.Entry(login_frame, width=40, show="*", font=("Arial", 11))
         password_entry.pack(pady=5)
-        # Load saved password if exists
-        saved_password = self.config.get('saved_password', '')
-        if saved_password:
-            password_entry.insert(0, saved_password)
-        
-        # Remember Me checkbox
         remember_var = tk.BooleanVar(value=self.config.get('remember_me', False))
         ttk.Checkbutton(login_frame, text="Remember Me", variable=remember_var).pack(pady=10)
         
@@ -1457,16 +873,11 @@ class SimplifiedACInfinityGUI:
                 if self.devices:
                     # Save remember me preference
                     self.remember_me = remember_var.get()
-                    self.config['remember_me'] = self.remember_me
-                    
-                    # Save credentials if Remember Me is checked
-                    if self.remember_me:
-                        self.config['saved_email'] = email
-                        self.config['saved_password'] = password
-                    else:
-                        self.config.pop('saved_email', None)
-                        self.config.pop('saved_password', None)
-                    
+                    Config.forget(self.config)
+                    if self.remember_me and not Config.remember(self.config, email, password):
+                        self.remember_me = False
+                        messagebox.showwarning("Remember Me", "Windows could not protect the password. It was not saved.")
+
                     self.selected_device = self.devices[0]
                     login_frame.destroy()
                     self.create_main_interface()
@@ -1529,7 +940,8 @@ class SimplifiedACInfinityGUI:
         # Device selector (if multiple devices)
         if len(self.devices) > 1:
             ttk.Label(header_frame, text="Device:", font=("Arial", 12)).pack(side=tk.LEFT, padx=5)
-            device_names = [d.get('devName', f"Device {i+1}") for i, d in enumerate(self.devices)]
+            self.device_choices = device_choices(self.devices)
+            device_names = list(self.device_choices)
             self.device_var = tk.StringVar(value=device_names[0])
             device_dropdown = ttk.Combobox(header_frame, textvariable=self.device_var,
                                           values=device_names, state="readonly", width=20)
@@ -1557,32 +969,33 @@ class SimplifiedACInfinityGUI:
         sensor_frame.pack(fill=tk.X, pady=(0, 15))
         
         # Inside tent (probe) sensors
-        inside_frame = ttk.LabelFrame(sensor_frame, text="Inside Tent (Probe)", padding="10")
+        inside_frame = ttk.LabelFrame(sensor_frame, text="Current readings", padding="10")
         inside_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 5))
         
         inside_display = ttk.Frame(inside_frame)
         inside_display.pack()
         
+        self.source_labels = {}
         self.inside_temp_label = ttk.Label(inside_display, text="--°F", 
                                           font=("Arial", 16, "bold"), foreground="#FF6B35")
         self.inside_temp_label.grid(row=0, column=0, padx=15)
-        ttk.Label(inside_display, text="Temp", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=0)
+        self.source_labels["temperature_f"] = ttk.Label(inside_display, text="Temp", foreground="gray")
+        self.source_labels["temperature_f"].grid(row=1, column=0)
         
         self.inside_humidity_label = ttk.Label(inside_display, text="--%", 
                                               font=("Arial", 16, "bold"), foreground="#004E89")
         self.inside_humidity_label.grid(row=0, column=1, padx=15)
-        ttk.Label(inside_display, text="Humidity", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=1)
+        self.source_labels["humidity"] = ttk.Label(inside_display, text="Humidity", foreground="gray")
+        self.source_labels["humidity"].grid(row=1, column=1)
         
         self.inside_vpd_label = ttk.Label(inside_display, text="-- kPa", 
                                          font=("Arial", 16, "bold"), foreground="#1B9E3E")
         self.inside_vpd_label.grid(row=0, column=2, padx=15)
-        ttk.Label(inside_display, text="VPD", font=("Arial", 8), 
-                 foreground="gray").grid(row=1, column=2)
+        self.source_labels["vpd"] = ttk.Label(inside_display, text="VPD", foreground="gray")
+        self.source_labels["vpd"].grid(row=1, column=2)
         
         # Outside/room (controller) sensors
-        outside_frame = ttk.LabelFrame(sensor_frame, text="Outside/Room (Controller)", padding="10")
+        outside_frame = ttk.LabelFrame(sensor_frame, text="Controller fields", padding="10")
         outside_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(5, 0))
         
         outside_display = ttk.Frame(outside_frame)
@@ -1607,8 +1020,17 @@ class SimplifiedACInfinityGUI:
                  foreground="gray").grid(row=1, column=2)
         
         # Port controls
-        self.ports_frame = ttk.Frame(main_frame)
-        self.ports_frame.pack(expand=True, fill=tk.BOTH)
+        viewport = ttk.Frame(main_frame)
+        viewport.pack(expand=True, fill=tk.BOTH)
+        canvas = tk.Canvas(viewport, height=180, highlightthickness=0)
+        scroll = ttk.Scrollbar(viewport, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+        self.ports_frame = ttk.Frame(canvas)
+        content = canvas.create_window(0, 0, anchor="nw", window=self.ports_frame)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(content, width=e.width))
+        self.ports_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         
         self.load_port_controls()
         
@@ -1618,6 +1040,9 @@ class SimplifiedACInfinityGUI:
         
         # Start scheduler for automation
         if not self.scheduler.running:
+            self.automation = Automation(self.controller, self.devices)
+            self.automation.events = self.scheduler.events
+            self.scheduler.default_callback = self.automation
             self.scheduler.start()
         
         # Initial refresh
@@ -1751,39 +1176,28 @@ class SimplifiedACInfinityGUI:
         self.port_controls.clear()
         
         device_id = self.selected_device.get('devId')
-        port_count = self.selected_device.get('devPortCount', 4)
-        ports_data = self.selected_device.get('deviceInfo', {}).get('ports', [])
-        
-        for port_num in range(1, min(port_count + 1, 5)):
-            port_data = next((p for p in ports_data if p.get('port') == port_num), None)
-            
-            if not port_data or port_data.get('online') != 1:
-                continue
-            
+        self.last_port_speeds.clear()
+        for port_num, port_data in online_ports(self.selected_device).items():
             try:
                 port_settings = self.client.get_port_settings(device_id, port_num)
-                dev_setting = port_settings.get('devSetting', {})
-                
-                device_type = "Fan"
-                sec_fuc_devtype = dev_setting.get('secFucDevtype', 0)
-                is_open_dose_time = dev_setting.get('isOpenDoseTime', 0)
-                
-                if sec_fuc_devtype == 1793:
-                    device_type = "Oscillating Fan"
-                elif is_open_dose_time == 1:
-                    device_type = "Light"
-                elif port_num == 1:
-                    device_type = "Inline Fan"
-                
-                # Get custom label if exists
+            except Exception as exc:
+                self.log(f"Port {port_num} metadata unavailable: {exc}")
+                port_settings = {}
+            try:
                 port_key = f"{device_id}_{port_num}"
+                override = self.config.get("port_types", {}).get(port_key)
+                detected = identify_equipment(port_settings, port_data)
+                device_type = EQUIPMENT.get(override, detected["name"])
                 port_name = self.config.get('port_labels', {}).get(port_key, 
                                                                    f'Port {port_num}')
-                current_speed = port_data.get('speak', 0)
+                current_speed = int(port_data.get('speak') or 0)
                 
                 port_control = self.create_port_control(self.ports_frame, port_num, 
                                                        port_name, device_type, 
                                                        current_speed, True)
+                if detected["devtype"] == 1793:
+                    ttk.Label(port_control["frame"], text="Oscillation is controlled on the device.").pack(anchor=tk.W)
+                port_control["detected"] = detected
                 self.port_controls[port_num] = port_control
                 self.last_port_speeds[port_num] = current_speed
             except Exception as e:
@@ -1792,25 +1206,60 @@ class SimplifiedACInfinityGUI:
     def on_device_change(self, event=None):
         """Handle device selection change."""
         if hasattr(self, 'device_var'):
-            selected_name = self.device_var.get()
+            selected_id = self.device_choices.get(self.device_var.get())
             for device in self.devices:
-                if device.get('devName', '') == selected_name:
+                if device.get('devId') == selected_id:
                     self.selected_device = device
                     self.load_port_controls()
                     self.refresh_sensors()
                     break
     
+    def refresh_write_controls(self):
+        if not self.selected_device:
+            return
+        device = str(self.selected_device["devId"])
+        blocked = self.scheduler.read_only or device in self.scheduler.paused
+        for control in self.port_controls.values():
+            control["speed_dropdown"].configure(state="disabled" if blocked else "readonly")
+
+    def toggle_monitoring(self):
+        try:
+            self.scheduler.set_read_only(not self.scheduler.read_only)
+        except OSError:
+            pass  # Scheduler queues a monitoring-only alert.
+        self.refresh_write_controls()
+
+    def resume_selected_device(self):
+        device = str(self.selected_device["devId"])
+        reason = self.scheduler.paused.get(device)
+        if reason and messagebox.askyesno(
+            "Resume device writes",
+            f"Paused after {reason}. Resume manual controls and automation for {device}? "
+            "Other active schedules may run immediately."
+        ):
+            try:
+                self.scheduler.resume(device)
+            except OSError:
+                pass  # Scheduler queues a monitoring-only alert.
+            self.refresh_write_controls()
+
     def show_settings_menu(self):
         """Show settings popup menu."""
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="Alert Settings", command=self.show_alert_settings)
         menu.add_command(label="Color Ranges", command=self.show_color_ranges)
-        menu.add_command(label="Rename Ports", command=self.show_rename_ports)
+        menu.add_command(label="Port Labels and Equipment", command=self.show_rename_ports)
         menu.add_command(label="Open Live Chart", command=self.open_live_chart)
         menu.add_command(label="Open VPD Chart", command=self.open_vpd_chart)
         menu.add_command(label="Open Log Viewer", command=self.open_log_viewer)
         menu.add_command(label="View Notification Log", command=self.show_notification_log)
         menu.add_command(label="Automation Scheduler", command=self.show_scheduler_window)
+        monitoring = tk.BooleanVar(value=self.scheduler.read_only)
+        menu.add_checkbutton(label="Read-only monitoring (all devices)", variable=monitoring,
+                             command=self.toggle_monitoring)
+        paused = str(self.selected_device["devId"]) in self.scheduler.paused
+        menu.add_command(label="Resume paused device...", command=self.resume_selected_device,
+                         state="normal" if paused else "disabled")
         menu.add_command(label="Set Timer...", command=self.set_timer)
         menu.add_command(label="Cancel Timer", command=self.cancel_timer)
         menu.add_separator()
@@ -2055,56 +1504,66 @@ class SimplifiedACInfinityGUI:
             row=7, column=0, columnspan=2, pady=20)
     
     def show_rename_ports(self):
-        """Show port renaming dialog."""
+        """Edit local labels and equipment hints without sending device commands."""
         dialog = tk.Toplevel(self.root)
-        dialog.title("Rename Ports")
-        dialog.geometry("400x400")
-        
-        ttk.Label(dialog, text="Custom Port Labels", 
-                 font=("Arial", 14, "bold")).pack(pady=10)
-        
-        frame = ttk.Frame(dialog, padding="20")
+        dialog.title("Port Labels and Equipment")
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=18)
         frame.pack(fill=tk.BOTH, expand=True)
-        
-        device_id = self.selected_device.get('devId')
+        device_id = self.selected_device["devId"]
         entries = {}
-        
-        row = 0
-        for port_num in sorted(self.port_controls.keys()):
-            port_key = f"{device_id}_{port_num}"
-            current_label = self.config.get('port_labels', {}).get(port_key, f'Port {port_num}')
-            
-            ttk.Label(frame, text=f"Port {port_num}:", 
-                     font=("Arial", 10, "bold")).grid(row=row, column=0, sticky=tk.W, pady=5)
-            
-            var = tk.StringVar(value=current_label)
-            entry = ttk.Entry(frame, textvariable=var, width=25)
-            entry.grid(row=row, column=1, padx=10, pady=5)
-            entries[port_key] = var
-            row += 1
-        
+        ttk.Label(frame, text="Local labels only. Equipment type does not change device controls.").grid(
+            row=0, column=0, columnspan=4, pady=(0, 14))
+        for col, title in enumerate(("Port", "Display name", "Equipment type", "Auto detection")):
+            ttk.Label(frame, text=title, font=("Arial", 10, "bold")).grid(
+                row=1, column=col, sticky=tk.W, padx=6)
+
+        options = {"Automatic": None, **{name: kind for kind, name in EQUIPMENT.items()}}
+        for row, (port, control) in enumerate(sorted(self.port_controls.items()), 2):
+            key = f"{device_id}_{port}"
+            label = tk.StringVar(value=self.config.get("port_labels", {}).get(key, f"Port {port}"))
+            kind = self.config.get("port_types", {}).get(key)
+            choice = tk.StringVar(value=EQUIPMENT.get(kind, "Automatic"))
+            ttk.Label(frame, text=str(port)).grid(row=row, column=0, padx=6)
+            ttk.Entry(frame, textvariable=label, width=22).grid(row=row, column=1, padx=6, pady=5)
+            ttk.Combobox(frame, textvariable=choice, values=list(options), state="readonly",
+                         width=18).grid(row=row, column=2, padx=6)
+            detected = control["detected"]
+            hint = detected["name"]
+            if detected["source"] != "unknown":
+                hint += f" ({detected['source']})"
+            ttk.Label(frame, text=hint).grid(row=row, column=3, sticky=tk.W, padx=6)
+            entries[port] = (label, choice)
+
         def save_labels():
-            if 'port_labels' not in self.config:
-                self.config['port_labels'] = {}
-            
-            for port_key, var in entries.items():
-                self.config['port_labels'][port_key] = var.get()
-            
+            for port, (label, choice) in entries.items():
+                save_port_preferences(self.config, device_id, port, label.get(), options[choice.get()])
             Config.save(self.config)
-            self.load_port_controls()  # Reload with new labels
-            messagebox.showinfo("Success", "Port labels saved!")
+            if self.selected_device.get("devId") == device_id:
+                self.refresh_port_labels()
             dialog.destroy()
-        
-        ttk.Button(frame, text="Save Labels", command=save_labels).grid(
-            row=row, column=0, columnspan=2, pady=20)
-    
+
+        ttk.Button(frame, text="Save", command=save_labels).grid(
+            row=len(entries) + 2, column=0, columnspan=4, pady=(14, 0))
+
+    def refresh_port_labels(self):
+        device_id = self.selected_device["devId"]
+        for port, control in self.port_controls.items():
+            key = f"{device_id}_{port}"
+            label = self.config.get("port_labels", {}).get(key, f"Port {port}")
+            kind = self.config.get("port_types", {}).get(key)
+            equipment = EQUIPMENT.get(kind, control["detected"]["name"])
+            control["frame"].configure(text=f"{label} ({equipment})")
+
     def create_port_control(self, parent, port_num, port_name, device_type, 
                            current_speed, is_online):
         """Create simplified port control."""
         port_frame = ttk.LabelFrame(parent, text=f"{port_name} ({device_type})", padding="15")
         port_frame.pack(fill=tk.X, pady=5)
         
-        control_dict = {'port_num': port_num}
+        control_dict = {'port_num': port_num, 'frame': port_frame}
         
         # Status indicator
         status_frame = ttk.Frame(port_frame)
@@ -2169,61 +1628,45 @@ class SimplifiedACInfinityGUI:
         speed_dropdown.pack(side=tk.LEFT, padx=10)
         speed_dropdown.bind("<<ComboboxSelected>>", lambda e: on_speed_change(speed_var.get()))
         control_dict['speed_dropdown'] = speed_dropdown
-        
-        if device_type == "Oscillating Fan":
-            osc_frame = ttk.Frame(port_frame)
-            osc_frame.pack(fill=tk.X, pady=(10, 0))
-            
-            ttk.Label(osc_frame, 
-                     text="Note: Oscillation settings are hardware-controlled and read-only",
-                     font=("Arial", 9), foreground="#FF6B35").pack(side=tk.LEFT)
+        if self.scheduler.read_only or str(self.selected_device["devId"]) in self.scheduler.paused:
+            speed_dropdown.configure(state="disabled")
         
         return control_dict
     
     def set_port_speed(self, port_num, target_speed):
-        """Set port speed with gradual ramping."""
-        import time
-        import threading
-        
-        # Lock this port to prevent auto-refresh from overwriting during update
-        self.port_update_locks[port_num] = time.time()
-        
-        last_request = self.last_api_request.get(port_num, 0)
-        time_since_last = time.time() - last_request
-        if time_since_last < 1.0:
-            time.sleep(1.0 - time_since_last)
-        
-        self.last_api_request[port_num] = time.time()
-        
-        device_id = self.selected_device.get('devId')
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        self.log(f"API: Setting Port {port_num} to Speed {target_speed}")
-        
+        """Reserve the user override before starting the worker thread."""
+        device_id = self.selected_device["devId"]
+        controller = self.controller
+        try:
+            run = self.scheduler.prepare_manual(
+                device_id, port_num,
+                lambda: controller.set_manual_speed(device_id, port_num, target_speed)
+            )
+        except (CommandCancelled, OSError) as error:
+            self.refresh_write_controls()
+            messagebox.showwarning("Command blocked", str(error))
+            self.update_port_display(port_num)
+            return
+
+        token = time.time()
+        port_key = (device_id, port_num)
+        self.port_update_locks[port_key] = token
+
+        def finished():
+            if self.port_update_locks.get(port_key) == token:
+                del self.port_update_locks[port_key]
+                if (self.controller is controller and self.selected_device
+                        and self.selected_device["devId"] == device_id):
+                    self.update_port_display(port_num)
+
         def do_update():
             try:
-                if target_speed == 1:
-                    self.controller.set_speed_gradual(device_id, port_num, 2, step_delay=1.0)
-                    time.sleep(1.1)
-                    self.controller.set_speed_gradual(device_id, port_num, 1, step_delay=1.0)
-                else:
-                    self.controller.set_speed_gradual(device_id, port_num, target_speed, step_delay=3.0)
-                
-                self.root.after(500, lambda: self.update_port_display(port_num))
-                if port_num in self.port_controls:
-                    self.port_controls[port_num]['is_on_var'].set(target_speed > 0)
-                
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✓ Speed updated")
-            except Exception as e:
-                print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ✗ Error: {e}")
+                run()
             finally:
-                # Release lock after 5 seconds to allow auto-refresh to update again
-                time.sleep(5)
-                if port_num in self.port_update_locks:
-                    del self.port_update_locks[port_num]
-        
+                self.root.after(500, finished)
+
         threading.Thread(target=do_update, daemon=True).start()
-    
+
     def update_port_display(self, port_num):
         """Update single port display."""
         if port_num not in self.port_controls:
@@ -2237,7 +1680,13 @@ class SimplifiedACInfinityGUI:
             control = self.port_controls[port_num]
             control['speed_display'].config(text=f"Speed: {current_speed}")
             control['is_on_var'].set(current_speed > 0)
-            
+            control['speed_var'].set(current_speed)
+            control['speed_value_label'].config(text=str(current_speed))
+            control['power_status'].config(
+                text="POWERED ON" if current_speed else "POWERED OFF",
+                foreground="#00AA00" if current_speed else "#CC0000",
+            )
+
             self.last_port_speeds[port_num] = current_speed
         except:
             pass
@@ -2246,12 +1695,14 @@ class SimplifiedACInfinityGUI:
         """Build tray tooltip showing latest readings and timer state."""
         try:
             parts = []
-            if self.latest_inside_temp is not None and self.latest_inside_humidity is not None:
-                vpd_in = f"{self.latest_inside_vpd:.2f} kPa" if self.latest_inside_vpd is not None else "-- kPa"
-                parts.append(f"Inside: {self.latest_inside_temp:.1f}°F {self.latest_inside_humidity:.1f}% {vpd_in}")
-            if self.latest_outside_temp is not None and self.latest_outside_humidity is not None:
-                vpd_out = f"{self.latest_outside_vpd:.2f} kPa" if self.latest_outside_vpd is not None else "-- kPa"
-                parts.append(f"Outside: {self.latest_outside_temp:.1f}°F {self.latest_outside_humidity:.1f}% {vpd_out}")
+            for panel, title in (("inside", "Current"), ("outside", "Controller")):
+                metrics = []
+                for key, unit in (("temp", "\N{DEGREE SIGN}F"), ("humidity", "%"), ("vpd", " kPa")):
+                    value = getattr(self, f"latest_{panel}_{key}")
+                    if value is not None:
+                        metrics.append(f"{value:.2f}{unit}")
+                if metrics:
+                    parts.append(title + " " + " ".join(metrics))
             # Timer status if active
             if self.timer_end_ts:
                 remaining = int(max(0, self.timer_end_ts - time.time()))
@@ -2368,9 +1819,27 @@ class SimplifiedACInfinityGUI:
                 self.last_alert_time = current_time
                 self.last_alert_message = toast_message
         else:
-            self.alert_indicator.config(text="✓ Normal", foreground="#00AA00")
+            if inside_temp is None or inside_humidity is None:
+                self.alert_indicator.config(text="Incomplete readings", foreground="gray")
+            else:
+                self.alert_indicator.config(text="✓ Normal", foreground="#00AA00")
             self.last_alert_message = None
             self.last_alert_time = 0  # Reset cooldown when back to normal
+
+    def process_schedule_events(self):
+        """Only the Tk thread may display notifications or refresh widgets."""
+        try:
+            if self.automation:
+                event = self.automation.events.get_nowait()
+                if event[2] == "error":
+                    self.refresh_write_controls()
+                self.send_toast(*event)
+                if event[2] == "info":
+                    self.refresh_sensors()
+        except Empty:
+            pass
+        finally:
+            self.root.after(500, self.process_schedule_events)
 
     def send_toast(self, title, message, notification_type="info"):
         """
@@ -2397,7 +1866,7 @@ class SimplifiedACInfinityGUI:
             # Try showing a toast; if it doesn't activate, fall back to dialog
             shown = False
             try:
-                shown = self.toaster.show_toast(title, message, duration=5, threaded=True, sound=True)
+                shown = self.toaster.show_toast(title, message, duration=5, threaded=True)
             except Exception:
                 shown = False
 
@@ -2491,131 +1960,74 @@ class SimplifiedACInfinityGUI:
             pass
     
     def refresh_sensors(self):
-        """Refresh sensor readings."""
-        try:
-            device_id = self.selected_device.get('devId')
-            device_info = self.selected_device.get('deviceInfo', {})
-            
-            # Inside (probe)
-            sensors = device_info.get('sensors', [])
-            inside_temp = None
-            inside_humidity = None
-            inside_vpd = None
-            
-            for sensor in sensors:
-                sensor_type = sensor.get('sensorType')
-                sensor_data = sensor.get('sensorData', 0)
-                if sensor_type == 0:
-                    inside_temp = sensor_data / 100.0
-                elif sensor_type == 2:
-                    inside_humidity = sensor_data / 100.0
-                elif sensor_type == 3:
-                    inside_vpd = sensor_data / 100.0
-            
-            # Outside (controller)
-            outside_temp = device_info.get('temperatureF', 0) / 100.0
-            outside_humidity = device_info.get('humidity', 0) / 100.0
-            outside_vpd_raw = device_info.get('vpdnums', 0)
-            outside_vpd = outside_vpd_raw / 100.0 if outside_vpd_raw else None
-            
-            # Update displays with color coding
-            if inside_temp is not None:
-                temp_color = self.get_value_color(inside_temp, 'temp')
-                hum_color = self.get_value_color(inside_humidity, 'humidity')
-                vpd_color = self.get_value_color(inside_vpd, 'vpd')
+        """Render available metrics without treating absent fields as zeros."""
+        if not self.selected_device:
+            return
+        device_id = self.selected_device.get("devId")
+        if getattr(self, "_history_device", None) != device_id:
+            self._history_device = device_id
+            for series in self.history.values():
+                series.clear()
+            self.trend_last_values.clear()
+            self.last_alert_time = 0
+        readings = decode_readings(self.selected_device.get("deviceInfo"))
+        metrics = (
+            ("temperature_f", "temp", "Temp", "\N{DEGREE SIGN}F", 0.2),
+            ("humidity", "humidity", "Humidity", "%", 0.5),
+            ("vpd", "vpd", "VPD", " kPa", 0.03),
+        )
+        for field, kind, name, unit, tolerance in metrics:
+            source = readings["sources"][field]
+            self.source_labels[field].configure(text=f"{name} ({source})")
+            for panel, values in (("inside", readings), ("outside", readings["controller"])):
+                value = values[field]
+                key = f"{panel}_{kind}"
+                setattr(self, "latest_" + key, value)
+                arrow = self._trend_arrow(key, value, tolerance)
+                text = "--" if value is None else f"{value:.2f}{unit}{arrow}"
+                getattr(self, key + "_label").configure(
+                    text=text, foreground=self.get_value_color(value, kind)
+                )
+        self.check_alerts(readings["temperature_f"], readings["humidity"])
+        self._update_tray_title()
 
-                temp_arrow = self._trend_arrow('inside_temp', inside_temp, 0.2)
-                hum_arrow = self._trend_arrow('inside_humidity', inside_humidity, 0.5)
-                vpd_arrow = self._trend_arrow('inside_vpd', inside_vpd, 0.03)
-                
-                self.inside_temp_label.config(text=f"{inside_temp:.1f}°F{temp_arrow}", foreground=temp_color)
-                self.inside_humidity_label.config(text=f"{inside_humidity:.1f}%{hum_arrow}", foreground=hum_color)
-                if inside_vpd is not None:
-                    self.inside_vpd_label.config(text=f"{inside_vpd:.2f} kPa{vpd_arrow}", foreground=vpd_color)
-                else:
-                    self.inside_vpd_label.config(text="-- kPa", foreground="#888888")
-                # Store latest values for sampler and tray tooltip
-                self.latest_inside_temp = inside_temp
-                self.latest_inside_humidity = inside_humidity
-                self.latest_inside_vpd = inside_vpd
-                
-                # Check alerts
-                self.check_alerts(inside_temp, inside_humidity)
-            else:
-                self.inside_temp_label.config(text="No Probe", foreground="#888888")
-                self.inside_humidity_label.config(text="--", foreground="#888888")
-                self.inside_vpd_label.config(text="--", foreground="#888888")
-                self.alert_indicator.config(text="", foreground="gray")
-                # Clear latest if no probe
-                self.latest_inside_temp = None
-                self.latest_inside_humidity = None
-                self.latest_inside_vpd = None
-                self._trend_arrow('inside_temp', None, 0)
-                self._trend_arrow('inside_humidity', None, 0)
-                self._trend_arrow('inside_vpd', None, 0)
-            
-            # Color code outside sensors too
-            out_temp_color = self.get_value_color(outside_temp, 'temp')
-            out_hum_color = self.get_value_color(outside_humidity, 'humidity')
-            out_vpd_color = self.get_value_color(outside_vpd, 'vpd')
-            
-            out_temp_arrow = self._trend_arrow('outside_temp', outside_temp, 0.2)
-            out_hum_arrow = self._trend_arrow('outside_humidity', outside_humidity, 0.5)
-            out_vpd_arrow = self._trend_arrow('outside_vpd', outside_vpd, 0.03)
+    def apply_inventory(self, devices, client):
+        """Update the current selection on the Tk thread, ignoring expired sessions."""
+        if client is not self.client or not self.selected_device or not devices:
+            return
+        self.devices = devices
+        if self.automation:
+            self.automation.update_devices(devices)
+        current_id = self.selected_device["devId"]
+        current = next((d for d in devices if d.get("devId") == current_id), None)
+        if current is None:
+            self.selected_device = {"devId": current_id, "deviceInfo": {}}
+        else:
+            self.selected_device = current
+        if set(online_ports(self.selected_device)) != set(self.port_controls):
+            self.load_port_controls()
+        self.update_ui_from_background()
 
-            self.outside_temp_label.config(text=f"{outside_temp:.1f}°F{out_temp_arrow}", foreground=out_temp_color)
-            self.outside_humidity_label.config(text=f"{outside_humidity:.1f}%{out_hum_arrow}", foreground=out_hum_color)
-            if outside_vpd is not None:
-                self.outside_vpd_label.config(text=f"{outside_vpd:.2f} kPa{out_vpd_arrow}", foreground=out_vpd_color)
-            else:
-                self.outside_vpd_label.config(text="-- kPa", foreground="#888888")
-            # Store latest outside values
-            self.latest_outside_temp = outside_temp
-            self.latest_outside_humidity = outside_humidity
-            self.latest_outside_vpd = outside_vpd
-            
-            # Update tray tooltip with current summary (includes timer if active)
-            self._update_tray_title()
-        except Exception as e:
-            self.log(f"Error refreshing sensors: {e}")
-    
     def refresh_all(self):
-        """Refresh all displays."""
         try:
-            self.devices = self.client.get_devices()
-            if self.devices:
-                # Find current device in updated list
-                current_id = self.selected_device.get('devId')
-                for device in self.devices:
-                    if device.get('devId') == current_id:
-                        self.selected_device = device
-                        break
+            self.apply_inventory(self.client.get_devices(), self.client)
         except Exception as e:
             self.log(f"Error refreshing device data: {e}")
-        
-        self.refresh_sensors()
-        
-        for port_num in self.port_controls.keys():
-            self.update_port_display(port_num)
-    
+
     def auto_refresh(self):
         """Background auto-refresh."""
         if not self.auto_refresh_active:
             return
         
+        client = self.client
+
         def background_refresh():
             try:
-                devices = self.client.get_devices()
-                if devices:
-                    current_id = self.selected_device.get('devId')
-                    for device in devices:
-                        if device.get('devId') == current_id:
-                            self.selected_device = device
-                            break
-                    self.root.after(0, self.update_ui_from_background)
-            except:
+                devices = client.get_devices()
+                self.root.after(0, self.apply_inventory, devices, client)
+            except Exception:
                 pass
-        
+
         threading.Thread(target=background_refresh, daemon=True).start()
         try:
             interval = int(self.config.get('refresh_interval_ms', 5000))
@@ -2637,24 +2049,22 @@ class SimplifiedACInfinityGUI:
     def check_and_update_port_speeds(self):
         """Check and update port speeds if changed."""
         try:
-            ports_data = self.selected_device.get('deviceInfo', {}).get('ports', [])
-            
-            for port_num in self.port_controls.keys():
+            ports_data = online_ports(self.selected_device)
+            for port_num in self.port_controls:
                 try:
-                    # Skip ports that are currently being updated manually
-                    if port_num in self.port_update_locks:
+                    if (self.selected_device["devId"], port_num) in self.port_update_locks:
                         continue
-                    
-                    port_data = next((p for p in ports_data if p.get('port') == port_num), None)
+                    port_data = ports_data.get(port_num)
                     if not port_data:
                         continue
-                    
-                    current_speed = port_data.get('speak', 0)
+                    current_speed = int(port_data.get('speak') or 0)
                     last_speed = self.last_port_speeds.get(port_num, -1)
                     
                     if current_speed != last_speed:
                         self.last_port_speeds[port_num] = current_speed
                         control = self.port_controls[port_num]
+                        control['speed_var'].set(current_speed)
+                        control['speed_value_label'].config(text=str(current_speed))
                         control['speed_display'].config(text=f"Speed: {current_speed}")
                         
                         if current_speed == 0:

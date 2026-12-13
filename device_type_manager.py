@@ -1,9 +1,71 @@
 #!/usr/bin/env python3
 """Enhanced device manager with device-specific controls"""
 
-from typing import Dict, List, Optional
+from typing import Dict
 from ac_infinity_client import ACInfinityClient
 import json
+
+
+EQUIPMENT = {
+    "fan": "Fan",
+    "inline_fan": "Inline Fan",
+    "oscillating_fan": "Oscillating Fan",
+    "exhaust_fan": "Exhaust Fan",
+    "humidifier": "Humidifier",
+    "dehumidifier": "Dehumidifier",
+    "light": "Light",
+    "heater": "Heater",
+    "outlet": "Outlet",
+    "unknown": "Unknown",
+}
+TYPE_NAMES = {label.casefold(): key for key, label in EQUIPMENT.items()}
+TYPE_NAMES.update({"exhaust": "exhaust_fan", "grow light": "light"})
+
+
+def identify_equipment(settings, port_data=None, override=None):
+    """Classify display labels only. Never select a write protocol from a label."""
+    settings = settings if isinstance(settings, dict) else {}
+    nested = settings.get("devSetting")
+    nested = nested if isinstance(nested, dict) else {}
+    port_data = port_data if isinstance(port_data, dict) else {}
+    code = nested.get("secFucDevtype", settings.get("secFucDevtype"))
+    kind, source = "unknown", "unknown"
+    if override in EQUIPMENT:
+        kind, source = override, "override"
+    elif str(code) == "1793":
+        kind, source = "oscillating_fan", "metadata"
+    else:
+        # Match complete names only. In particular, a dehumidifier is not a humidifier.
+        for record in (nested, settings, port_data):
+            for key in ("deviceType", "devType", "portName"):
+                text = str(record.get(key, "")).strip().casefold().replace("_", " ")
+                if text in TYPE_NAMES:
+                    kind = TYPE_NAMES[text]
+                    source = "port name" if key == "portName" else "metadata"
+                    break
+            if source != "unknown":
+                break
+        if source == "unknown" and nested.get("isOpenDoseTime") in (1, "1"):
+            kind, source = "light", "dose setting"
+    return {"type": kind, "name": EQUIPMENT[kind], "source": source,
+            "devtype": 1793 if str(code) == "1793" else 0}
+
+
+def save_port_preferences(config, device_id, port, label, kind):
+    """Keep the local display name separate from the optional equipment type."""
+    if kind is not None and kind not in EQUIPMENT:
+        raise ValueError("Unsupported equipment type")
+    key = f"{device_id}_{port}"
+    labels = config.setdefault("port_labels", {})
+    overrides = config.setdefault("port_types", {})
+    if label.strip():
+        labels[key] = label.strip()
+    else:
+        labels.pop(key, None)
+    if kind is None:
+        overrides.pop(key, None)
+    else:
+        overrides[key] = kind
 
 
 class DeviceTypeManager:
@@ -12,21 +74,11 @@ class DeviceTypeManager:
     def __init__(self, client: ACInfinityClient):
         self.client = client
     
-    def get_device_type(self, device_id: str, port: int) -> Dict:
-        """Detect what type of device is connected to a port"""
+    def get_device_type(self, device_id: str, port: int, port_data=None, override=None) -> Dict:
+        """Read the port settings and resolve an equipment display label."""
         settings = self.client.get_port_settings(device_id, port)
-        dev_setting = settings.get('devSetting', {})
-        
-        sec_fuc_devtype = dev_setting.get('secFucDevtype', 0)
-        is_open_dose_time = dev_setting.get('isOpenDoseTime', 0)
-        
-        if sec_fuc_devtype == 1793:
-            return {'type': 'oscillating_fan', 'name': 'Oscillating Fan', 'devtype': 1793}
-        elif is_open_dose_time == 1:
-            return {'type': 'light', 'name': 'Light', 'devtype': 0}
-        else:
-            return {'type': 'fan', 'name': 'Fan', 'devtype': 0}
-    
+        return identify_equipment(settings, port_data, override)
+
     def get_oscillating_fan_params(self, device_id: str, port: int) -> Dict:
         """Get oscillating fan parameters"""
         settings = self.client.get_port_settings(device_id, port)
