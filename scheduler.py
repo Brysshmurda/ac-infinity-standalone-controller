@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Callable
 from enum import Enum
 import threading
-import time
+from pathlib import Path
 
 
 class ScheduleFrequency(Enum):
@@ -74,6 +74,30 @@ class ScheduleAction:
         self.description = description
         self.last_execution = None
     
+    def validate(self):
+        if self.action_type not in ("turn_on", "turn_off", "set_speed"):
+            raise ValueError("Unknown action")
+        if self.action_type == "set_speed" and (
+            type(self.action_value) is not int or not 0 <= self.action_value <= 10
+        ):
+            raise ValueError("Speed must be between 0 and 10")
+        if not self.device_id or type(self.port) is not int or self.port < 1:
+            raise ValueError("A device and positive port number are required")
+        if self.trigger_type == "time":
+            self.trigger_time()
+        elif self.trigger_type == "range":
+            start, end = self.trigger_value.split("-")
+            for value in (start, end):
+                datetime.strptime(value, "%H:%M")
+            if start == end:
+                raise ValueError("Start and end must differ")
+        else:
+            raise ValueError("Unknown trigger type")
+
+    def trigger_time(self):
+        fmt = "%H:%M:%S" if self.trigger_value.count(":") == 2 else "%H:%M"
+        return datetime.strptime(self.trigger_value, fmt).time()
+
     def to_dict(self) -> Dict:
         """Convert to dictionary for JSON serialization."""
         return {
@@ -112,7 +136,7 @@ class ScheduleAction:
 class Scheduler:
     """Manages scheduled automation tasks."""
     
-    def __init__(self, schedule_file: str = "schedules.json", check_interval: int = 60):
+    def __init__(self, schedule_file: str = "schedules.json", check_interval: int = 1, default_callback: Callable = None):
         """
         Initialize scheduler.
         
@@ -124,6 +148,10 @@ class Scheduler:
         self.check_interval = check_interval
         self.actions: Dict[str, ScheduleAction] = {}
         self.action_callbacks: Dict[str, Callable] = {}  # Map action_id -> callback
+        self.default_callback = default_callback
+        self._stop = threading.Event()
+        self._save_lock = threading.Lock()
+        self._retry_after = {}
         self.running = False
         self.check_thread = None
         
@@ -145,9 +173,12 @@ class Scheduler:
     def save_schedules(self):
         """Save schedules to file."""
         try:
-            data = [action.to_dict() for action in self.actions.values()]
-            with open(self.schedule_file, 'w') as f:
-                json.dump(data, f, indent=2)
+            with self._save_lock:
+                data = [action.to_dict() for action in list(self.actions.values())]
+                path = Path(self.schedule_file)
+                tmp = path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data, indent=2), encoding="utf8")
+                tmp.replace(path)
         except Exception as e:
             print(f"Error saving schedules: {e}")
     
@@ -177,6 +208,7 @@ class Scheduler:
         if action_id in self.actions:
             del self.actions[action_id]
             self.action_callbacks.pop(action_id, None)
+            self._retry_after.pop(action_id, None)
             self.save_schedules()
             return True
         return False
@@ -201,60 +233,58 @@ class Scheduler:
     def start(self):
         """Start the scheduler background thread."""
         if not self.running:
+            self._stop = threading.Event()
             self.running = True
-            self.check_thread = threading.Thread(target=self._check_loop, daemon=True)
+            self.check_thread = threading.Thread(target=self._check_loop, args=(self._stop,), daemon=True)
             self.check_thread.start()
     
     def stop(self):
         """Stop the scheduler."""
         self.running = False
-        if self.check_thread:
-            self.check_thread.join(timeout=5)
+        self._stop.set()
     
-    def _check_loop(self):
-        """Background thread loop that checks for due actions."""
-        while self.running:
-            try:
-                self._check_due_actions()
-            except Exception as e:
-                print(f"Error in scheduler check loop: {e}")
-            time.sleep(self.check_interval)
-    
-    def _check_due_actions(self):
-        """Check which actions are due and execute them."""
-        now = datetime.now()
-        
-        for action in self.actions.values():
-            if not action.enabled:
+    def _check_loop(self, stop):
+        while not stop.is_set():
+            self._check_due_actions(stop=stop)
+            stop.wait(self.check_interval)
+
+    def _check_due_actions(self, now=None, stop=None):
+        for action in self.get_all_actions():
+            if stop and stop.is_set():
+                return
+            if not action.enabled or self.actions.get(action.action_id) is not action:
                 continue
-            
-            # Check if action is due
-            if self._is_action_due(action, now):
-                self._execute_action(action)
-    
-    def _is_action_due(self, action: ScheduleAction, now: datetime) -> bool:
-        """
-        Check if an action is due to execute.
-        
-        Args:
-            action: ScheduleAction to check
-            now: Current datetime
-            
-        Returns:
-            True if action should execute
-        """
-        # Check frequency constraints
-        if not self._check_frequency(action, now):
-            return False
-        
-        # Check trigger type
+            try:
+                current = now or datetime.now()
+                if current < self._retry_after.get(action.action_id, datetime.min):
+                    continue
+                if self._is_action_due(action, current):
+                    self._execute_action(action, current)
+            except Exception as exc:
+                print(f"Invalid schedule {action.action_id}: {exc}")
+
+    def _occurrence(self, action, now):
+        """Return the current trigger's start, or None outside its window."""
         if action.trigger_type == "time":
-            return self._check_time_trigger(action, now)
+            start = datetime.combine(now.date(), action.trigger_time())
+            duration = timedelta(minutes=1)
         elif action.trigger_type == "range":
-            return self._check_range_trigger(action, now)
-        
-        return False
-    
+            left, right = action.trigger_value.split("-")
+            start = datetime.combine(now.date(), datetime.strptime(left, "%H:%M").time())
+            end = datetime.combine(now.date(), datetime.strptime(right, "%H:%M").time())
+            if end < start:
+                end += timedelta(days=1)
+            duration = end - start
+        else:
+            return None
+        if start > now:
+            start -= timedelta(days=1)
+        return start if now - start < duration else None
+
+    def _is_action_due(self, action, now):
+        occurrence = self._occurrence(action, now)
+        return occurrence is not None and self._check_frequency(action, occurrence)
+
     def _check_frequency(self, action: ScheduleAction, now: datetime) -> bool:
         """Check if action should run based on frequency."""
         if action.frequency == ScheduleFrequency.ONCE:
@@ -271,72 +301,33 @@ class Scheduler:
             return now.date() > last_exec.date()
         elif action.frequency == ScheduleFrequency.WEEKLY:
             # Run once per week
-            return (now - last_exec).days >= 7
+            return (now.date() - last_exec.date()).days >= 7
         elif action.frequency == ScheduleFrequency.MONTHLY:
             # Run once per month
-            if now.month != last_exec.month or now.year != last_exec.year:
-                return True
+            return (now.year, now.month) > (last_exec.year, last_exec.month)
         
         return False
     
-    def _check_time_trigger(self, action: ScheduleAction, now: datetime) -> bool:
-        """Check if a time-based trigger is active."""
+    def _execute_action(self, action, now=None):
+        callback = self.action_callbacks.get(action.action_id, self.default_callback)
+        if callback is None:
+            return False
+        now = now or datetime.now()
+        occurrence = self._occurrence(action, now)
         try:
-            # Parse time string HH:MM:SS
-            time_parts = action.trigger_value.split(':')
-            hour = int(time_parts[0])
-            minute = int(time_parts[1])
-            second = int(time_parts[2]) if len(time_parts) > 2 else 0
-            
-            # Check if current time matches (with 1-minute tolerance)
-            if (now.hour == hour and now.minute == minute):
-                return True
-        except (ValueError, IndexError, AttributeError):
-            pass
-        
-        return False
-    
-    def _check_range_trigger(self, action: ScheduleAction, now: datetime) -> bool:
-        """Check if current time is within a range."""
-        try:
-            # Parse time range HH:MM-HH:MM
-            times = action.trigger_value.split('-')
-            start_parts = times[0].split(':')
-            end_parts = times[1].split(':')
-            
-            start_hour = int(start_parts[0])
-            start_minute = int(start_parts[1])
-            end_hour = int(end_parts[0])
-            end_minute = int(end_parts[1])
-            
-            now_minutes = now.hour * 60 + now.minute
-            start_minutes = start_hour * 60 + start_minute
-            end_minutes = end_hour * 60 + end_minute
-            
-            if end_minutes < start_minutes:
-                # Range spans midnight
-                return now_minutes >= start_minutes or now_minutes < end_minutes
-            else:
-                return start_minutes <= now_minutes < end_minutes
-        except (ValueError, IndexError, AttributeError):
-            pass
-        
-        return False
-    
-    def _execute_action(self, action: ScheduleAction):
-        """Execute a scheduled action."""
-        # Mark as executed
-        action.last_execution = datetime.now().isoformat()
+            if callback(action) is False:
+                raise RuntimeError("Controller rejected action")
+        except Exception as exc:
+            self._retry_after[action.action_id] = now + timedelta(seconds=10)
+            print(f"Error executing scheduled action {action.action_id}: {exc}")
+            return False
+
+        self._retry_after.pop(action.action_id, None)
+        # Record the intended occurrence so late polls don't consume the next day.
+        action.last_execution = (occurrence or now).isoformat()
         self.save_schedules()
-        
-        # Call registered callback if exists
-        callback = self.action_callbacks.get(action.action_id)
-        if callback:
-            try:
-                callback(action)
-            except Exception as e:
-                print(f"Error executing scheduled action {action.action_id}: {e}")
-    
+        return True
+
     def get_action(self, action_id: str) -> Optional[ScheduleAction]:
         """Get a scheduled action by ID."""
         return self.actions.get(action_id)

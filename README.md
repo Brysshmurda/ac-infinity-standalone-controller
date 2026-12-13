@@ -31,6 +31,32 @@ AC Infinity Controller is a **professional-grade automation system** for control
 
 ---
 
+## Automation and account settings
+
+The desktop scheduler runs while the application is open and signed in. It checks every second.
+Time triggers accept `HH:MM` or `HH:MM:SS` in local time. A late poll can run an action
+up to 60 seconds after its target. Failed commands retry after 10 seconds while the trigger
+is active. A missed window does not replay hours later. Check previously saved one-time
+actions before relying on them. Earlier versions could mark them complete without sending a command.
+
+Remember Me uses Windows DPAPI under the current Windows account. The first launch migrates
+a legacy saved password. If protection fails, the app drops the password and requires manual
+sign-in. Login fields are excluded from settings imports and exports. Older backups and exports
+may still contain plaintext passwords. HTTPS requests use 5-second connect and 15-second read
+timeouts. Controller updates retain the API's query parameters, so avoid sharing raw URLs.
+
+### Offline tests on Windows
+
+Run from the project directory with Python 3.10 and the runtime dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+The tests use temporary files, Windows DPAPI, and simulated controller requests.
+
 ## ✨ Features
 
 ### Core Features (v1.0+)
