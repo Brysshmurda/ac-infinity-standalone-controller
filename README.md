@@ -31,6 +31,63 @@ AC Infinity Controller is a **professional-grade automation system** for control
 
 ---
 
+## Automation and account settings
+
+The desktop scheduler runs while the application is open and signed in. It checks every second.
+Time triggers accept `HH:MM` or `HH:MM:SS` in local time. A late poll can run an action
+within 60 seconds of its target. A missed window does not replay hours later. Check
+previously saved one-time actions before relying on them. Earlier versions could mark
+them complete without sending a command.
+
+### Controller ports
+
+The desktop controls show connected ports with their original numbers. Scroll to see
+additional ports. The scheduler lists the selected controller's advertised ports and
+any additional reported ports through port 8. If capacity is missing, only reported
+numbers are available. An unavailable target is skipped.
+
+### Cloud command recovery
+
+- Scheduled commands get at most three attempts per occurrence, including the initial attempt.
+  Only transient failures qualify for a retry. The two randomized delays are 5 to 7.5 seconds
+  and 10 to 15 seconds. A server Retry-After deadline can extend either delay. Attempts never
+  start outside the trigger window. A speed ramp may require several API calls per attempt.
+- Before a retry, the app reads the port mode and speed. If the requested state is already
+  present, the command succeeds without another write. Failed reads do not trigger blind writes.
+- A manual change supersedes pending schedules for the same port in the current window.
+  Newer scheduled actions supersede older retries. Manual commands never retry automatically.
+  Cancellation stops future writes but cannot recall a request already sent.
+- A permanent error or three consecutive failures pause writes for the affected device.
+  Check its state and connectivity, sign in again if required, select the device and choose
+  **Settings > Resume paused device**. Other active schedules may run immediately. Resuming
+  preserves server cooldowns and does not revive an exhausted occurrence.
+- **Settings > Read-only monitoring (all devices)** suspends manual and scheduled writes
+  while sensor readings continue. Turn it off to allow writes again. A device pause still
+  requires separate recovery.
+
+The scheduler reads older schedule lists. On save it writes an object containing the actions,
+attempt counts, pauses, monitoring preference and cooldowns to `schedules.json`. Keep a backup
+of the original file if you plan to downgrade. If the file cannot be loaded or updated,
+the app suspends writes. Repair the file or restore a backup and restart.
+
+Remember Me uses Windows DPAPI under the current Windows account. The first launch migrates
+a legacy saved password. If protection fails, the app drops the password and requires manual
+sign-in. Login fields are excluded from settings imports and exports. Older backups and exports
+may still contain plaintext passwords. HTTPS requests use 5-second connect and 15-second read
+timeouts. Controller updates retain the API's query parameters, so avoid sharing raw URLs.
+
+### Offline tests on Windows
+
+Run from the project directory with Python 3.10 and the runtime dependencies.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+The tests use temporary files, Windows DPAPI, and simulated controller requests.
+
 ## ✨ Features
 
 ### Core Features (v1.0+)
