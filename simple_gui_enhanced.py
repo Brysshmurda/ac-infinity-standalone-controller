@@ -959,6 +959,10 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         
         ttk.Button(header_frame, text="↻ Refresh", 
                   command=self.refresh_all).pack(side=tk.RIGHT, padx=2)
+
+        self.last_updated_label = ttk.Label(header_frame, font=("Segoe UI", 10))
+        self.last_updated_label.pack(side=tk.RIGHT, padx=10)
+        self.mark_inventory_updated()  # Initial inventory returned during login.
         
         # Alert status indicator
         self.alert_indicator = ttk.Label(header_frame, text="", font=("Arial", 10, "bold"))
@@ -1991,6 +1995,12 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.check_alerts(readings["temperature_f"], readings["humidity"])
         self._update_tray_title()
 
+    def mark_inventory_updated(self):
+        """Local time of the latest cloud inventory, independent of sensor changes."""
+        self.last_updated_label.configure(
+            text=datetime.now().strftime("Last updated  %b %d, %I:%M:%S %p")
+        )
+
     def apply_inventory(self, devices, client):
         """Update the current selection on the Tk thread, ignoring expired sessions."""
         if client is not self.client or not self.selected_device or not devices:
@@ -2007,6 +2017,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         if set(online_ports(self.selected_device)) != set(self.port_controls):
             self.load_port_controls()
         self.update_ui_from_background()
+        if current is not None:
+            self.mark_inventory_updated()
 
     def refresh_all(self):
         try:
