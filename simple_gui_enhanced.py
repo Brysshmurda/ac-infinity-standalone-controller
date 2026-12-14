@@ -73,8 +73,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.toaster = ToastNotifier() if 'ToastNotifier' in globals() and ToastNotifier else None
         
         # Initialize managers for new features
-        self.notification_manager = NotificationManager("notification_log.json")
-        self.scheduler = Scheduler("schedules.json")
+        self.notification_manager = NotificationManager(Config.APP_DIR / "notification_log.json")
+        self.scheduler = Scheduler(Config.APP_DIR / "schedules.json")
         self.automation = None
         self.instance_manager = SingleInstanceManager("AC_Infinity_Controller")
         self.last_closed_notification_ids = []  # Track recently closed notifications
@@ -122,8 +122,6 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.dashboard = None
         # Secondary VPD-only chart
         self.vpd_chart_window = None
-        # Remember Me state
-        self.remember_me = False
         self.vpd_chart_canvas = None
         self.vpd_chart_window_sec = 43200
         self.vpd_chart_offset_sec = 0
@@ -165,6 +163,9 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         try:
             email = self.config.get('saved_email')
             password = Config.password(self.config)
+            if not password:
+                self.create_login_screen("Windows could not unlock the saved login. Please sign in again.")
+                return
             
             self.client = ACInfinityClient(email, password)
             self.client.login()
@@ -173,7 +174,6 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             self.devices = self.client.get_devices()
             
             if self.devices:
-                self.remember_me = True
                 self.selected_device = self.devices[0]
                 self.create_main_interface()
                 # Always keep live updates on
@@ -186,13 +186,11 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 self.log("Auto-login successful")
             else:
                 self.log("Auto-login failed: No devices found")
-                self.create_login_screen()
+                self.create_login_screen("No controllers found. Your login is still saved.")
         except Exception as e:
-            self.log(f"Auto-login failed: {e}")
-            # Clear invalid credentials and show login screen
-            Config.forget(self.config)
-            Config.save(self.config)
-            self.create_login_screen()
+            # A connection or inventory failure tells us nothing about password validity.
+            self.log(f"Auto-login failed: {type(e).__name__}")
+            self.create_login_screen("Automatic sign-in failed. Your login is still saved.")
 
     def check_single_instance(self):
         """
@@ -259,7 +257,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     def open_app_folder(self):
         """Open the application folder in Explorer."""
         try:
-            os.startfile(os.path.abspath('.'))
+            os.startfile(Config.APP_DIR)
         except Exception as e:
             messagebox.showerror("Error", f"Failed to open folder: {e}")
 
@@ -575,7 +573,6 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         self.monitor = None
         self.devices = []
         self.selected_device = None
-        self.remember_me = False
         
         self.dashboard = None
         self._history_device = None
@@ -623,7 +620,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         def do_hide(icon, item):
             self.hide_window()
         def do_exit(icon, item):
-            self.quit_app()
+            self.root.after(0, self.quit_app)
         def do_refresh_now(icon, item):
             self.root.after(0, self.refresh_all)
         def do_open_chart(icon, item):
@@ -746,24 +743,22 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
     def quit_app(self):
         """Quit application completely."""
         self.auto_refresh_active = False
-        # Stop scheduler and release instance lock
         self.scheduler.stop()
-        self.instance_manager.release_lock()
-        
-        # Save config one final time before exit
         try:
-            # Persist window geometry
-            self.root.update_idletasks()
             self.config['window_geometry'] = self.root.winfo_geometry()
-        except Exception:
-            pass
-        # Clear credentials if Remember Me was not checked
-        if not self.remember_me:
-            Config.forget(self.config)
-        Config.save(self.config)
-        if self.tray_icon:
-            self.tray_icon.stop()
-        self.root.quit()
+            # A failed startup must not clear the saved preference on exit.
+            if not self.config.get("remember_me"):
+                Config.forget(self.config)
+            Config.save(self.config)
+        except (OSError, tk.TclError, ValueError, TypeError) as error:
+            self.log(f"Could not save settings on exit: {type(error).__name__}")
+        finally:
+            self.instance_manager.release_lock()
+            try:
+                if self.tray_icon:
+                    self.tray_icon.stop()
+            finally:
+                self.root.destroy()
     
     def setup_autostart(self):
         """Setup Windows autostart."""
@@ -833,7 +828,7 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         else:
             self.remove_autostart()
     
-    def create_login_screen(self):
+    def create_login_screen(self, notice=None):
         """Create login interface."""
         login_frame = ttk.Frame(self.root, padding="40")
         login_frame.pack(expand=True, fill=tk.BOTH)
@@ -854,6 +849,22 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         password_entry.pack(pady=5)
         remember_var = tk.BooleanVar(value=self.config.get('remember_me', False))
         ttk.Checkbutton(login_frame, text="Remember Me", variable=remember_var).pack(pady=10)
+
+        if notice:
+            ttk.Label(login_frame, text=notice, wraplength=380).pack(pady=5)
+
+            def retry_saved_login():
+                login_frame.destroy()
+                self.attempt_auto_login()
+
+            def forget_saved_login():
+                Config.forget(self.config)
+                Config.save(self.config)
+                login_frame.destroy()
+                self.create_login_screen()
+
+            ttk.Button(login_frame, text="Retry saved login", command=retry_saved_login).pack(pady=3)
+            ttk.Button(login_frame, text="Forget saved login", command=forget_saved_login).pack(pady=3)
         
         def login():
             email = email_entry.get()
@@ -872,10 +883,9 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 
                 if self.devices:
                     # Save remember me preference
-                    self.remember_me = remember_var.get()
-                    Config.forget(self.config)
-                    if self.remember_me and not Config.remember(self.config, email, password):
-                        self.remember_me = False
+                    if not remember_var.get():
+                        Config.forget(self.config)
+                    elif not Config.remember(self.config, email, password):
                         messagebox.showwarning("Remember Me", "Windows could not protect the password. It was not saved.")
 
                     self.selected_device = self.devices[0]

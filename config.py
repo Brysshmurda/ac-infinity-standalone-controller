@@ -1,21 +1,29 @@
 import json
 import os
+import sys
 from pathlib import Path
 
 import pywintypes
 import win32crypt
 
 
+def application_directory():
+    """Windows startup can set the working directory to System32."""
+    entry = sys.executable if getattr(sys, "frozen", False) else __file__
+    return Path(entry).resolve().parent
+
+
 class Config:
     """Configuration management."""
-    CONFIG_FILE = "ac_infinity_config.json"
+    APP_DIR = application_directory()
+    CONFIG_FILE = APP_DIR / "ac_infinity_config.json"
 
     @staticmethod
     def load():
         """Load configuration from file."""
         if os.path.exists(Config.CONFIG_FILE):
             try:
-                with open(Config.CONFIG_FILE, 'r') as f:
+                with open(Config.CONFIG_FILE, 'r', encoding="utf8") as f:
                     data = json.load(f)
             except (OSError, ValueError):
                 data = None
