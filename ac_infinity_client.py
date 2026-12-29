@@ -3,11 +3,17 @@ AC Infinity Cloud API Client
 Provides programmatic access to AC Infinity devices through their cloud API.
 """
 
-import json
-from cloud_policy import CloudError, check_write
+from cloud_policy import CloudError, CommandCancelled, check_write
+from port_modes import mode_block, mode_signature, number
+from ports import online_ports
 import requests
+import time
 from typing import Dict, List
 from datetime import datetime
+
+
+class AmbiguousManualWrite(CloudError):
+    """A manual write returned an error despite a possible output change."""
 
 
 class ACInfinityClient:
@@ -182,7 +188,88 @@ class ACInfinityClient:
         except requests.exceptions.RequestException as e:
             raise CloudError.from_request(e) from None
     
-    def set_device_port(self, device_id: str, port: int, setting: Dict) -> Dict:
+    def get_automation_groups(self, device_id, device_type):
+        """Read the mobile app's advanced rules separately from port modes."""
+        if not self.user_id:
+            raise CloudError("Sign in to read automation rules.")
+        try:
+            response = self.session.post(
+                f"{self.BASE_URL}/api/version=2.0/dev/getGroups",
+                data={"devId": device_id},
+                headers={"devId": str(device_id), "devType": str(device_type)},
+                timeout=self.TIMEOUT, allow_redirects=False)
+            response.raise_for_status()
+            result = response.json()
+        except requests.exceptions.RequestException as exc:
+            raise CloudError.from_request(exc) from None
+        if result.get("code") != 200:
+            raise CloudError.from_status(result.get("code"), response)
+        groups = result.get("data")
+        if not isinstance(groups, list) or not all(isinstance(g, dict) for g in groups):
+            raise CloudError("Automation response unavailable.")
+        return groups
+
+    def _confirm_mode_after_error(self, device_id, port, target, current):
+        """Read only. A level by itself cannot confirm a mode change."""
+        expected = mode_signature(dict(current, atType=target))
+        level = {1: current["offSpead"], 2: current["onSpead"]}.get(target)
+        for delay in (0.6, 1.5, 2.5):
+            time.sleep(delay)
+            check_write()
+            device = next((d for d in self.get_devices() if d.get("devId") == device_id), None)
+            live = online_ports(device).get(port) if device else None
+            if (not live or device["deviceInfo"].get("online") not in (1, "1")
+                    or str(live.get("isOpenAutomation")) not in ("0", "False")):
+                return False
+            if number(live.get("curMode")) != target:
+                continue
+            actual = self.get_port_settings(device_id, port)
+            if (isinstance(actual, dict) and str(actual.get("devId")) == str(device_id)
+                    and number(actual.get("externalPort")) == port
+                    and number(actual.get("atType")) == target and not mode_block(actual, target)
+                    and mode_signature(actual) == expected
+                    and (level is None or number(live.get("speak")) == number(actual.get("speak")) == number(level))):
+                check_write()
+                return True
+        return False
+
+    def switch_port_mode(self, device_id, port, target, reviewed):
+        """Send one mode change using fresh settings. Never retry a mode change."""
+        device = next((d for d in self.get_devices() if d.get("devId") == device_id), None)
+        live = online_ports(device).get(port) if device else None
+        if (not live or (device.get("deviceInfo") or {}).get("online") not in (1, "1")
+                or str(live.get("isOpenAutomation")) not in ("0", "False")
+                or number(live.get("curMode")) != number(reviewed.get("atType"))):
+            raise CommandCancelled("Port status changed or unavailable.")
+        current = self.get_port_settings(device_id, port)
+        if (not isinstance(current, dict) or mode_block(current, target)
+                or not {"schedStartTime", "schedEndtTime", "modeType", "activeHt",
+                        "activeLt", "activeHh", "activeLh"}.issubset(current)
+                or mode_signature(current) != mode_signature(reviewed)
+                or number(current.get("externalPort")) != port
+                or str(current.get("devId")) != str(device_id)):
+            raise CommandCancelled("Port settings changed or unavailable.")
+        if number(current.get("atType")) == target:
+            return
+        if number(device.get("devType")) in (20, 21, 22):
+            self._set_ai_controller_port(device_id, port, {"atType": target}, current)
+        else:
+            try:
+                self._set_standard_controller_port(device_id, port, {"atType": target}, current)
+            except CloudError as error:
+                if number(device.get("devType")) != 18 or error.code != "100001":
+                    raise
+                if self._confirm_mode_after_error(device_id, port, target, current):
+                    return
+                raise CloudError(f"Cloud code 100001. Port {port} mode unconfirmed.") from error
+        actual = self.get_port_settings(device_id, port)
+        if (not isinstance(actual, dict) or number(actual.get("atType")) != target
+                or str(actual.get("devId")) != str(device_id)
+                or number(actual.get("externalPort")) != port
+                or mode_signature(actual) != mode_signature(dict(current, atType=target))):
+            raise CloudError("Mode change unconfirmed. Check the controller.")
+
+    def set_device_port(self, device_id: str, port: int, setting: Dict, *, expected_level=None) -> Dict:
         """
         Set parameters for a specific port on a device.
         
@@ -209,12 +296,33 @@ class ACInfinityClient:
         # AI controllers use a different endpoint
         devices = self.get_devices()
         device = next((d for d in devices if str(d.get('devId')) == str(device_id)), None)
-        is_ai_controller = device and device.get('devType') in [20, 21, 22]
+        if not device:
+            raise CommandCancelled("Controller is no longer available.")
+        is_ai_controller = number(device.get("devType")) in (20, 21, 22)
+        if expected_level is not None:
+            live = online_ports(device).get(port)
+            mode = number(current_settings.get("atType"))
+            if (not live or (device.get("deviceInfo") or {}).get("online") not in (1, "1")
+                    or number(live.get("speak")) != expected_level
+                    or mode not in (1, 2) or number(live.get("curMode")) != mode
+                    or str(live.get("isOpenAutomation")) not in ("0", "False")
+                    or mode_block(current_settings, setting["atType"])
+                    or number(current_settings.get("externalPort")) != port
+                    or str(current_settings.get("devId")) != str(device_id)
+                    or not {"schedStartTime", "schedEndtTime", "activeHt", "activeLt",
+                            "activeHh", "activeLh", "modeType"}.issubset(current_settings)):
+                raise CommandCancelled("Manual port state changed or unavailable.")
         
         if is_ai_controller:
             return self._set_ai_controller_port(device_id, port, setting, current_settings)
-        else:
+        try:
             return self._set_standard_controller_port(device_id, port, setting, current_settings)
+        except CloudError as error:
+            # Only the write itself can have taken effect. Never reinterpret
+            # errors from the inventory/settings reads above.
+            if expected_level is not None and number(device.get("devType")) == 18 and error.code == "100001":
+                raise AmbiguousManualWrite(str(error), code=error.code) from error
+            raise
     
     def _set_ai_controller_port(self, device_id: str, port: int, setting: Dict, current_settings: Dict) -> Dict:
         """Set port settings for AI controllers (Type 20, 21, 22) using modeAndSetting endpoint."""
@@ -280,81 +388,21 @@ class ACInfinityClient:
     
     def _set_standard_controller_port(self, device_id: str, port: int, setting: Dict, current_settings: Dict) -> Dict:
         """Set port settings for standard controllers using addDevMode endpoint."""
-        from urllib.parse import urlencode
         
-        # List of all device control keys (from Home Assistant integration)
-        device_control_keys = [
-            'devId', 'externalPort', 'modeSetid', 'modeType', 'masterPort', 'surplus',
-            'onSpead', 'offSpead', 'onSelfSpead', 'atType', 'powerState', 'power',
-            'loadState', 'loadType', 'speak', 'abnormalState', 'toward',
-            'schedStartTime', 'schedEndtTime', 'acitveTimerOn', 'acitveTimerOff',
-            'activeCycleOn', 'activeCycleOff', 'activeHtVpd', 'activeHtVpdNums',
-            'activeLtVpd', 'activeLtVpdNums', 'vpdstatus', 'vpdnums', 'vpdSettingMode',
-            'targetVpd', 'targetVpdSwitch', 'isUpdateVpdNums',
-            'devHt', 'activeHt', 'devLt', 'activeLt', 'temperature', 'targetTemp',
-            'targetTSwitch', 'insideTemp', 'outsideTemp', 'devHtf', 'devLtf',
-            'temperatureF', 'targetTempF', 'devHh', 'activeHh', 'devLh', 'activeLh',
-            'humidity', 'targetHumi', 'targetHumiSwitch', 'trend', 'tTrend', 'hTrend',
-            'insideTrend', 'outsideTrend', 'unit', 'ecOrTds', 'ecUnit', 'tdsUnit',
-            'ecTdsSettingMode', 'ecTdsAccuracy', 'ecTdsTargetSwitch',
-            'ecTdsTargetValueEcUs', 'ecTdsTargetValueEcMs', 'ecTdsTargetValueTdsPpm',
-            'ecTdsTargetValueTdsPpt', 'ecTdsHighSwitch', 'ecTdsHighValueEcUs',
-            'ecTdsHighValueEcMs', 'ecTdsHighValueTdsPpm', 'ecTdsHighValueTdsPpt',
-            'ecTdsLowSwitchEc', 'ecTdsLowSwitchTds', 'ecTdsLowValueEcUs',
-            'ecTdsLowValueEcMs', 'ecTdsLowValueTdsPpm', 'ecTdsLowValueTdsPpt',
-            'phSettingMode', 'phAccuracy', 'phTargetSwitch', 'phTargetValue',
-            'phHighSwitch', 'phHighValue', 'phLowSwitch', 'phLowValue',
-            'co2SettingMode', 'co2Accuracy', 'co2TargetSwitch', 'co2TargetValue',
-            'co2HighSwitch', 'co2HighValue', 'co2LowSwitch', 'co2LowValue',
-            'co2FanSettingMode', 'co2FanAccuracy', 'co2FanTargetSwitch',
-            'co2FanTargetValue', 'co2FanHighSwitch', 'co2FanHighValue',
-            'co2FanLowSwitch', 'co2FanLowValue', 'moistureSettingMode',
-            'moistureAccuracy', 'moistureTargetSwitch', 'moistureTargetValue',
-            'moistureHighSwitch', 'moistureHighValue', 'moistureLowSwitch',
-            'moistureLowValue', 'waterLevelSettingMode', 'waterLevelAccuracy',
-            'waterLevelTargetSwitch', 'waterLevelTargetValue', 'waterLevelHighSwitch',
-            'waterLevelHighValue', 'waterLevelLowSwitch', 'waterLevelLowValue',
-            'waterTempSettingMode', 'waterTempAccuracy', 'waterTempTargetSwitch',
-            'waterTempTargetValue', 'waterTempHighSwitch', 'waterTempHighValue',
-            'waterTempLowSwitch', 'waterTempLowValue', 'waterTempTargetValueF',
-            'waterTempHighValueF', 'waterTempLowValueF', 'isOpenAutomation',
-            'settingMode', 'onlyUpdateSpeed', 'restore'
-        ]
-        
-        # Build parameters dictionary with all fields
-        # Exclude fields that shouldn't be sent in updates
-        exclude_fields = {'devSetting', 'fieldSet', 'ipcSetting', 'timestamp', 'reportSeq'}
-        
-        update_params = {}
-        for key in device_control_keys:
-            if key in exclude_fields:
-                continue
-            value = setting.get(key, current_settings.get(key))
-            # Skip if value is None and not in settings (field doesn't exist for this device)
-            if value is None:
-                continue
-            elif isinstance(value, bool):
-                value = str(value).lower()
-            elif isinstance(value, (dict, list)):
-                value = json.dumps(value)
-            update_params[key] = str(value)
-        
-        # Always include devId and port (port is not in device_control_keys)
-        update_params['devId'] = str(device_id)
-        update_params['port'] = str(port)
-        
-        # Apply user-specified settings on top
-        for key, value in setting.items():
-            update_params[key] = str(value)
-        
-        # Use URL parameters with empty POST body (matching Home Assistant implementation)
-        endpoint = f"{self.BASE_URL}/api/dev/addDevMode?{urlencode(update_params)}"
-        
-        
+        # addDevMode replaces the flat record. Keep new firmware fields, omit
+        # record IDs and nested objects, and encode flags as integer form values.
+        skip = {"modeSetid", "devSetting", "fieldSet", "ipcSetting", "timestamp",
+                "reportSeq", "devMacAddr", "devTimeZone"}
+        payload = {k: int(v) if isinstance(v, bool) else v
+                   for k, v in {**current_settings, **setting}.items()
+                   if k not in skip and isinstance(v, (str, int, float, bool))}
+        payload.update(devId=str(device_id), externalPort=port)
+        if (number(payload.get("onSpead")) or 0) > 0:
+            payload["modeType"] = 2
         try:
-            # POST with URL parameters and no body data
             check_write()
-            response = self.session.post(endpoint, data=None, timeout=self.TIMEOUT, allow_redirects=False)
+            response = self.session.post(f"{self.BASE_URL}/api/dev/addDevMode", data=payload,
+                                         timeout=self.TIMEOUT, allow_redirects=False)
             response.raise_for_status()
             
             data = response.json()

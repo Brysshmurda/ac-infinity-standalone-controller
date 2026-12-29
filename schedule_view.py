@@ -1,20 +1,178 @@
 import tkinter as tk
+import threading
 from tkinter import ttk, messagebox
 from ports import device_choices, port_numbers
+from port_modes import (MODES, mode_label, mode_block, number, triggers, schedule,
+                        summary, group_rules, vpd_triggers)
 from scheduler import ScheduleAction, ScheduleFrequency
 
 
 class ScheduleView:
+    def refresh_controller_settings(self, done=None, port_number=None):
+        """Read settings outside Tk. Ignore older results across sessions and writes."""
+        device = self.selected_device
+        client = self.client
+        device_id = device["devId"]
+        rows = dict(self.port_controls)
+        if port_number is not None:
+            rows = {port_number: rows[port_number]}
+        token = object()
+        self.settings_refresh = token
+
+        def apply(results, groups):
+            if self.client is not client:
+                return
+            if (self.settings_refresh is not token or not self.selected_device
+                    or self.selected_device["devId"] != device_id):
+                if done:
+                    done(False)
+                return
+            self.controller_groups = groups
+            for port, settings in results.items():
+                if (self.port_controls.get(port) is rows[port]
+                        and (device_id, port) not in self.port_update_locks):
+                    rows[port]["row"].set_settings(settings)
+            if done:
+                done(True)
+            self.root.event_generate("<<ControllerSettingsUpdated>>", when="tail")
+
+        def read():
+            results = {}
+            for port in rows:
+                try:
+                    settings = client.get_port_settings(device_id, port)
+                    results[port] = settings if isinstance(settings, dict) else {}
+                except Exception:
+                    results[port] = {}
+            try:
+                groups = client.get_automation_groups(device_id, device.get("devType"))
+            except Exception:
+                groups = None
+            self.root.after(0, apply, results, groups)
+
+        threading.Thread(target=read, daemon=True).start()
+
+    def show_port_mode(self, port):
+        row = self.port_controls[port]["row"]
+        device = self.selected_device
+        device_id = device["devId"]
+        win = tk.Toplevel(self.root)
+        win.title(f"Port {port} · Controller settings")
+        win.transient(self.root)
+        win.grab_set()
+        body = ttk.Frame(win, padding=20)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text=f"Port {port}   {row.title['text']}", font=("Segoe UI", 15, "bold")).pack(anchor="w")
+        info = ttk.Label(body, text="Reading controller settings…", wraplength=465)
+        info.pack(anchor="w", pady=12)
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x")
+
+        def current():
+            return (win.winfo_exists() and self.selected_device
+                    and self.selected_device["devId"] == device_id
+                    and self.port_controls.get(port, {}).get("row") is row)
+
+        def change(target, settings):
+            if not current() or not row.enabled or row.settings is not settings:
+                messagebox.showwarning("Settings changed", "Reopen this port to review its current mode.", parent=win)
+                return
+            detail = summary(dict(settings, atType=target))
+            if target in (1, 2):
+                level = settings["onSpead" if target == 2 else "offSpead"]
+                detail = f"Saved level {level}"
+            if not messagebox.askyesno(
+                    "Change controller mode",
+                    f"Switch port {port} from {mode_label(settings)} to {MODES[target]}?\n\n"
+                    f"{detail}\n\nThis replaces the active mode immediately. "
+                    "Desktop schedules may still override it.", parent=win, default="no"):
+                return
+            if current() and row.enabled and row.settings is settings:
+                win.destroy()
+                self.set_port_mode(port, target, settings)
+
+        def render(fresh):
+            if not win.winfo_exists():
+                return
+            if not fresh or not current():
+                info.configure(text="Port changed. Close and reopen its settings.")
+                return
+            s = row.settings
+            rules = group_rules(self.controller_groups, port)
+            lines = [f"Current mode   {mode_label(s)}    ·    Live level {row.speed}",
+                     f"Saved on / off levels   {s.get('onSpead', '—')} / {s.get('offSpead', '—')}",
+                     "Saved Auto triggers   " + (triggers(s) or "None reported"),
+                     "Saved schedule   " + (schedule(s) or "None reported"),
+                     "VPD triggers   " + (vpd_triggers(s) or "None reported"),
+                     "Advanced rules   " + ("\n".join(rules) or "None reported"),
+                     "", "Times use the controller clock. Only the current mode is active."]
+            if not row.enabled or row.pending:
+                lines.append("Controls locked. Check the dashboard status.")
+            elif mode_block(s, 2):
+                lines.append(mode_block(s, 2))
+            info.configure(text="\n".join(lines))
+            for target in (3, 2, 1, 7):
+                available = row.enabled and not mode_block(s, target) and number(s.get("atType")) != target
+                ttk.Button(buttons, text=MODES[target], state="normal" if available else "disabled",
+                           command=lambda t=target: change(t, s)).pack(side="left", padx=3)
+
+        ttk.Button(body, text="Close", command=win.destroy).pack(anchor="e", pady=(12, 0))
+        self.refresh_controller_settings(render, port)
+
     def show_scheduler_window(self):
         """Show automation scheduler window."""
         win = tk.Toplevel(self.root)
         win.title("Automation Scheduler")
-        win.geometry("1000x600")
+        win.geometry("1050x700")
+        device_id = self.selected_device["devId"]
+        controller = ttk.LabelFrame(win, text="Controller settings · controller local time", padding=8)
+        controller.pack(fill="x", padx=10, pady=(10, 0))
+        cols = ("Port", "Equipment", "Mode", "Current settings", "Saved schedule", "Advanced rules")
+        modes = ttk.Treeview(controller, columns=cols, show="headings", height=6)
+        for name, width in zip(cols, (55, 145, 105, 245, 175, 248)):
+            modes.heading(name, text=name)
+            modes.column(name, width=width, minwidth=45)
+        scroll = ttk.Scrollbar(controller, command=modes.yview)
+        modes.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        modes.pack(fill="x")
+        hint = ttk.Label(controller, text="Double-click a port for saved triggers and mode controls.")
+        hint.pack(anchor="w", pady=(6, 0))
+
+        def show_modes(fresh=True):
+            if not win.winfo_exists():
+                return
+            modes.delete(*modes.get_children())
+            if not fresh or not self.selected_device or self.selected_device["devId"] != device_id:
+                hint.configure(text="Controller changed. Reopen Schedules.")
+                return
+            hint.configure(text="Double-click a port for saved triggers and mode controls.")
+            for port, control in self.port_controls.items():
+                row = control["row"]
+                s = row.settings
+                groups = group_rules(self.controller_groups, port)
+                modes.insert("", "end", iid=str(port), values=(
+                    port, row.title["text"], mode_label(s), summary(s), schedule(s) or "—",
+                    " / ".join(groups) or "—"))
+
+        def inspect(event):
+            item = modes.identify_row(event.y)
+            if (item and self.selected_device and self.selected_device["devId"] == device_id
+                    and int(item) in self.port_controls):
+                self.show_port_mode(int(item))
+
+        modes.bind("<Double-1>", inspect)
+        binding = self.root.bind("<<ControllerSettingsUpdated>>", lambda event: show_modes(), add="+")
+        win.bind("<Destroy>", lambda event: self.root.unbind("<<ControllerSettingsUpdated>>", binding)
+                 if event.widget is win else None)
+        show_modes()
+        if self.selected_device.get("devType") is not None:
+            self.refresh_controller_settings()
 
         # Header
         header_frame = ttk.Frame(win)
         header_frame.pack(fill=tk.X, padx=10, pady=10)
-        ttk.Label(header_frame, text="Scheduled Actions",
+        ttk.Label(header_frame, text="Desktop actions",
                  font=("Arial", 14, "bold")).pack(side=tk.LEFT)
 
         # Buttons
@@ -177,7 +335,13 @@ class ScheduleView:
         ttk.Button(btn_frame, text="➕ Add Action", command=add_action).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="🗑️ Delete", command=delete_action).pack(side=tk.LEFT, padx=5)
         ttk.Button(btn_frame, text="⏸️ Toggle", command=toggle_action).pack(side=tk.LEFT, padx=5)
-        ttk.Button(btn_frame, text="🔄 Refresh", command=refresh_list).pack(side=tk.LEFT, padx=5)
+        def refresh_all():
+            refresh_list()
+            show_modes()
+            if self.selected_device and self.selected_device["devId"] == device_id:
+                self.refresh_controller_settings()
+
+        ttk.Button(btn_frame, text="🔄 Refresh", command=refresh_all).pack(side=tk.LEFT, padx=5)
 
         # Treeview for actions
         columns = ('ID', 'Description', 'Action', 'Frequency', 'Trigger', 'Status')

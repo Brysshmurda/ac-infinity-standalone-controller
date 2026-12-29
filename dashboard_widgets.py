@@ -7,6 +7,7 @@ from collections import deque
 from PIL import ImageTk
 
 from dashboard_art import mix, sparkline, symbol
+from port_modes import mode_label, summary
 
 
 def face(size, bold=False):
@@ -178,6 +179,8 @@ class EquipmentRow(tk.Frame):
         self.last_on = 1
         self.oscillates = False
         self.pending = False
+        self.settings = {}
+        self.mode = Action(self, lambda: None, "Unknown", outlined=True, size=13)
         self.badge = tk.Canvas(self, bg=self["bg"], bd=0, highlightthickness=0)
         rounded(self.badge, 1, 1, 49, 37, 8, p["header"], p["border"])
         self.badge.create_text(25, 19, text=f"{port:02d}", font=face(17, True), fill=p["text"])
@@ -207,8 +210,16 @@ class EquipmentRow(tk.Frame):
         self.detail = "Oscillation on device" if self.oscillates else equipment if custom else ""
         self.update_detail()
 
+    def set_settings(self, settings):
+        self.settings = settings
+        self.mode.update_state(text=mode_label(settings), color=self.palette["blue"])
+        self.update_detail()
+
     def update_detail(self):
-        self.subtitle.configure(text="Updating..." if self.pending else self.detail)
+        detail = summary(self.settings) if self.settings else self.detail
+        if self.detail and detail != self.detail:
+            detail += " · " + self.detail
+        self.subtitle.configure(text="Updating..." if self.pending else detail)
         self.layout()
 
     def layout(self, event=None):
@@ -221,7 +232,8 @@ class EquipmentRow(tk.Frame):
         x = round(w*0.12)+32
         self.title.place(x=x, y=y-(9 if self.subtitle["text"] else 0), width=start-x-9, anchor="w")
         self.subtitle.place(x=x, y=y+13, width=start-x-9, anchor="w")
-        self.bars.place(x=start, y=y, width=round(w*0.28), height=32, anchor="w")
+        self.mode.place(x=start, y=y, width=round(w*.132), height=35, anchor="w")
+        self.bars.place(x=round(w*.53), y=y, width=round(w*.13), height=32, anchor="w")
         for widget, dx in ((self.minus, -43), (self.number, 0), (self.plus, 43)):
             widget.place(x=round(w*0.77)+dx, y=y, width=37, height=37, anchor="center")
         self.switch.place(x=round(w*0.94), y=y, width=64, height=37, anchor="center")

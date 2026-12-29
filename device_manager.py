@@ -4,7 +4,10 @@ Provides helper functions for common device operations.
 """
 
 from typing import Dict, List, Optional
-from ac_infinity_client import ACInfinityClient
+from ac_infinity_client import ACInfinityClient, AmbiguousManualWrite
+from cloud_policy import check_write, CloudError, CommandCancelled
+from port_modes import number
+from ports import online_ports
 from readings import decode_readings
 
 
@@ -36,17 +39,71 @@ class DeviceController:
         mode = int(settings["atType"])
         if target == 0:
             return mode == self.MODE_OFF
-        return mode == self.MODE_ON and int(settings["onSelfSpead"]) == target
+        return mode == self.MODE_ON and number(settings.get("speak", settings.get("onSelfSpead"))) == target
 
-    def set_manual_speed(self, device_id, port, target_speed):
-        """Preserve the speed-one startup sequence used by the desktop controls."""
+    def set_manual_speed(self, device_id, port, target_speed, *, displayed_level=None):
+        """Ramp from live output. Confirm each step without replaying writes."""
         import time
 
-        if target_speed == 1:
-            self.set_speed_gradual(device_id, port, 2, step_delay=1.0)
-            time.sleep(1.1)
-            return self.set_speed_gradual(device_id, port, 1, step_delay=1.0)
-        return self.set_speed_gradual(device_id, port, target_speed, step_delay=3.0)
+        if type(target_speed) is not int or target_speed not in range(11):
+            raise ValueError("Speed must be between 0 and 10")
+        if displayed_level is None:
+            displayed_level = number(self.client.get_port_settings(device_id, port).get("speak"))
+        if displayed_level not in range(11):
+            raise CommandCancelled("Live output unavailable.")
+        current = displayed_level
+        while current != target_speed:
+            check_write()
+            level = current + (1 if target_speed > current else -1)
+            mode = self.MODE_ON if level else self.MODE_OFF
+            updates = {"atType": mode, "onSelfSpead": level}
+            if level:
+                updates["onSpead"] = level
+            else:
+                updates["offSpead"] = 0
+            ambiguous = False
+            try:
+                self.client.set_device_port(device_id, port, updates, expected_level=current)
+            except AmbiguousManualWrite:
+                # Never continue a ramp after an ambiguous response. Verify
+                # both the output and the manual on/off mode for a final step.
+                if level != target_speed:
+                    raise
+                ambiguous = True
+            # Only poll for confirmation. Another write could override an app change.
+            for delay in (0.6, 1.5, 2.5):
+                time.sleep(delay)
+                check_write()
+                device = next((d for d in self.client.get_devices()
+                               if str(d.get("devId")) == str(device_id)), None)
+                live = online_ports(device).get(port) if device else None
+                if ambiguous:
+                    if (not live or device["deviceInfo"].get("online") not in (1, "1")
+                            or number(live.get("curMode")) != mode
+                            or str(live.get("isOpenAutomation")) not in ("0", "False")):
+                        raise CloudError(f"Cloud code 100001. Port {port} status changed or unavailable.")
+                    if number(live.get("speak")) != level:
+                        continue
+                    actual = self.client.get_port_settings(device_id, port)
+                    if (isinstance(actual, dict) and str(actual.get("devId")) == str(device_id)
+                            and number(actual.get("externalPort")) == port
+                            and number(actual.get("atType")) == mode
+                            and str(actual.get("isOpenAutomation")) in ("0", "False")
+                            and number(actual.get("speak")) == level):
+                        check_write()
+                        return
+                    continue
+                if not live or number(live.get("curMode")) not in (1, 2):
+                    raise CommandCancelled("Port disconnected or left manual mode.")
+                if number(live.get("speak")) == level and number(live["curMode"]) == mode:
+                    break
+            else:
+                if ambiguous:
+                    raise CloudError(f"Cloud code 100001. Port {port} level {level} unconfirmed.")
+                raise CloudError(f"Port {port} did not confirm level {level}.")
+            current = level
+            if current != target_speed:
+                time.sleep(2.4)
 
     def set_speed_gradual(self, device_id: str, port: int, target_speed: int, step_delay: float = 0.5) -> Dict:
         """
@@ -68,7 +125,7 @@ class DeviceController:
 
         # Get current speed
         settings = self.client.get_port_settings(device_id, port)
-        current_speed = int(settings.get('onSelfSpead', 0))
+        current_speed = int(settings.get('speak', settings.get('onSelfSpead', 0)))
         
         # Determine direction
         if current_speed == target_speed:

@@ -9,8 +9,9 @@ import requests
 
 
 class CloudError(Exception):
-    def __init__(self, message, *, transient=False, retry_after=0):
+    def __init__(self, message, *, transient=False, retry_after=0, code=None):
         super().__init__(message)
+        self.code = code
         self.transient = transient
         self.retry_after = retry_after
 
@@ -29,7 +30,7 @@ class CloudError(Exception):
                 except (TypeError, ValueError, OverflowError):
                     pass
         return cls(f"Cloud request rejected (code {code})",
-                   transient=transient, retry_after=delay)
+                   transient=transient, retry_after=delay, code=str(code))
 
     @classmethod
     def from_request(cls, error):

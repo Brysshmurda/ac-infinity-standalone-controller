@@ -30,7 +30,7 @@ class PortFormTests(unittest.TestCase):
         gui.automation = None
         gui.chart_window = None
         gui.port_update_locks = {}
-        gui.client.get_port_settings.return_value = {}
+        gui.client.get_port_settings.return_value = {"atType": 2, "isOpenAutomation": 0}
         gui.log = gui._update_tray_title = Mock()
         gui.scheduler = Mock(running=True, read_only=False, paused={})
         gui.scheduler.get_all_actions.return_value = []
@@ -259,7 +259,7 @@ class PortFormTests(unittest.TestCase):
             gui.dashboard.select_device(list(gui.device_choices)[1])
             with patch.object(gui.root, "after", side_effect=lambda ms, fn: fn()):
                 worker.call_args.kwargs["target"]()
-        gui.controller.set_manual_speed.assert_called_once_with("large", 7, 7)
+        gui.controller.set_manual_speed.assert_called_once_with("large", 7, 7, displayed_level=6)
         self.assertEqual(gui.port_update_locks, {})
         self.assertEqual(gui.port_controls[1]["row"].speed, 4)
 
@@ -274,3 +274,71 @@ class PortFormTests(unittest.TestCase):
         self.assertEqual(gui.dashboard["bg"], LIGHT["bg"])
         self.assertEqual(gui.dashboard.logo["text"], "Smokology")
         self.assertEqual(gui.dashboard.cards["temp"].value["fg"], LIGHT["text"])
+
+    def test_controller_schedules_are_separate_from_desktop_actions(self):
+        gui = self.gui
+        gui.apply_theme()
+        row = gui.port_controls[6]["row"]
+        row.set_settings(dict(atType=7, schedStartTime=240, schedEndtTime=59))
+        self.assertEqual(row.mode.text, "Schedule")
+        self.assertIn("04:00", row.subtitle["text"])
+        gui.show_scheduler_window()
+        win = next(w for w in gui.root.winfo_children() if isinstance(w, tk.Toplevel))
+        win.withdraw()
+        controller, desktop = [w for w in descendants(win) if isinstance(w, ttk.Treeview)]
+        style = ttk.Style(gui.root)
+        for table in (controller, desktop):
+            for state in ((), ("selected",)):
+                bg = gui.root.winfo_rgb(style.lookup(table.winfo_class(), "background", state))
+                fg = gui.root.winfo_rgb(style.lookup(table.winfo_class(), "foreground", state))
+                self.assertGreater(min(fg) - max(bg), 30000)
+        self.assertEqual(controller.get_children(), ("1", "6", "7", "8"))
+        self.assertIn("00:59", controller.set("6", "Saved schedule"))
+        self.assertFalse(desktop.get_children())
+        gui.show_port_mode = Mock()
+        row.switch.invoke()
+        gui.show_port_mode.assert_called_once_with(6)
+        gui.scheduler.prepare_manual.assert_not_called()
+
+    def test_mode_dialog_requires_confirmation_and_respects_pause(self):
+        gui = self.gui
+        row = gui.port_controls[8]["row"]
+        settings = dict(atType=2, isOpenAutomation=0, activeHt=1, devHtf=75,
+                        onSpead=5, offSpead=0)
+        gui.client.get_port_settings.return_value = settings
+        gui.client.get_automation_groups.return_value = []
+        gui.controller = Mock()
+        gui.scheduler.prepare_manual.side_effect = lambda device, port, run: run
+
+        def open_mode():
+            with patch("schedule_view.threading.Thread") as reader:
+                row.mode.invoke()
+                with patch.object(gui.root, "after", side_effect=lambda ms, fn, *a: fn(*a)):
+                    reader.call_args.kwargs["target"]()
+            dialog = next(w for w in gui.root.winfo_children() if isinstance(w, tk.Toplevel))
+            dialog.withdraw()
+            button = next(w for w in descendants(dialog) if isinstance(w, ttk.Button)
+                          and w["text"] == "Auto")
+            return dialog, button
+
+        gui.scheduler.paused["large"] = "Cloud error"
+        gui.refresh_write_controls()
+        dialog, button = open_mode()
+        self.assertTrue(button.instate(["disabled"]))
+        dialog.destroy()
+        gui.scheduler.paused.clear()
+        gui.refresh_write_controls()
+        dialog, button = open_mode()
+        with patch("schedule_view.messagebox.askyesno", return_value=False):
+            button.invoke()
+        gui.scheduler.prepare_manual.assert_not_called()
+        with patch("schedule_view.messagebox.askyesno", return_value=True), patch(
+                "simple_gui_enhanced.threading.Thread") as worker:
+            button.invoke()
+            self.assertTrue(row.pending)
+            self.assertEqual(row.mode.text, "Manual on")
+            with patch.object(gui.root, "after", side_effect=lambda ms, fn: fn()), patch.object(
+                    gui, "refresh_all"):
+                worker.call_args.kwargs["target"]()
+        gui.client.switch_port_mode.assert_called_once_with("large", 8, 3, settings)
+        self.assertFalse(row.pending)

@@ -75,7 +75,8 @@ class Dashboard(tk.Frame):
         header = panel(self.table, "header", height=39)
         header.pack(fill="x")
         for title, x, anchor in [("PORT", .052, "center"), ("EQUIPMENT", .11, "w"),
-                                 ("LEVEL", .38, "w"), ("POWER", .94, "center")]:
+                                 ("MODE", .446, "center"), ("LEVEL", .53, "w"),
+                                 ("POWER", .94, "center")]:
             label(header, title, 13, True, p["muted"]).place(relx=x, rely=.5, anchor=anchor)
         self.scroll = ttk.Scrollbar(self.table)
         self.viewport = tk.Canvas(self.table, bg=p["surface"], bd=0, highlightthickness=0,

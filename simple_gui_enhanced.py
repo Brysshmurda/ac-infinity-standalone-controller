@@ -23,6 +23,7 @@ from chart_views import ChartViews
 from schedule_view import ScheduleView
 from automation import Automation
 from ports import online_ports
+from port_modes import advanced, mode_block, number
 from dashboard import Dashboard
 from dashboard_widgets import EquipmentRow
 from readings import decode_readings
@@ -495,6 +496,11 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
             style.configure("TLabelFrame", background=self.bg_color, foreground=self.fg_color)
             style.configure("TButton", background=self.frame_bg, foreground=self.fg_color)
             style.configure("TCheckbutton", background=self.bg_color, foreground=self.fg_color)
+            # Clam paints populated rows separately from the empty field.
+            style.configure("Treeview", background="#182129", fieldbackground="#182129",
+                            foreground="#f1f5f9", rowheight=26)
+            style.map("Treeview", background=[("selected", "#225677")],
+                      foreground=[("selected", "#ffffff")])
             # Improve Combobox visibility in dark mode
             style.configure(
                 "TCombobox",
@@ -1011,6 +1017,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         
     def load_port_controls(self):
         """Load port controls for selected device."""
+        self.controller_groups = None
+        self.settings_refresh = None
         # Clear existing controls
         for widget in self.ports_frame.winfo_children():
             widget.destroy()
@@ -1036,6 +1044,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                 port_control = self.create_port_control(self.ports_frame, port_num, 
                                                        port_name, device_type, 
                                                        current_speed)
+                if isinstance(port_settings, dict) and port_settings:
+                    port_control["row"].set_settings(port_settings)
                 if detected["devtype"] == 1793:
                     port_control["row"].oscillates = True
                     port_control["row"].set_equipment(port_name, device_type)
@@ -1085,7 +1095,8 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         reason = self.scheduler.paused.get(device)
         if reason and messagebox.askyesno(
             "Resume device writes",
-            f"Paused after {reason}. Resume manual controls and automation for {device}? "
+            f"Paused after {reason}. Resume manual controls and automation for "
+            f"{self.selected_device.get('devName') or 'this controller'}? "
             "Other active schedules may run immediately."
         ):
             try:
@@ -1405,40 +1416,72 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
                             current_speed):
         row = EquipmentRow(parent, port_num, port_name, device_type, current_speed,
                            lambda target: self.set_port_speed(port_num, target))
+        row.mode.command = lambda: self.show_port_mode(port_num)
         return {"row": row}
 
     def set_port_speed(self, port_num, target_speed):
+        row = self.port_controls[port_num]["row"]
+        if not row.enabled:
+            return
+        if advanced(row.settings) or number(row.settings.get("atType")) not in (1, 2):
+            self.show_port_mode(port_num)
+            return
+        controller = self.controller
+        device_id = self.selected_device["devId"]
+        displayed_level = row.speed
+        self._submit_port_command(port_num, lambda: controller.set_manual_speed(
+            device_id, port_num, target_speed, displayed_level=displayed_level))
+
+    def set_port_mode(self, port_num, target, reviewed):
+        row = self.port_controls[port_num]["row"]
+        if (not row.enabled or row.settings is not reviewed or mode_block(reviewed, target)
+                or number(reviewed.get("atType")) == target):
+            return
+        client = self.client
+        device_id = self.selected_device["devId"]
+        self._submit_port_command(port_num, lambda: client.switch_port_mode(
+            device_id, port_num, target, reviewed), mode_change=True)
+
+    def _submit_port_command(self, port_num, command, mode_change=False):
         """Reserve the user override before starting the worker thread."""
         device_id = self.selected_device["devId"]
         controller = self.controller
         try:
-            run = self.scheduler.prepare_manual(
-                device_id, port_num,
-                lambda: controller.set_manual_speed(device_id, port_num, target_speed)
-            )
+            run = self.scheduler.prepare_manual(device_id, port_num, command)
         except (CommandCancelled, OSError) as error:
             self.refresh_write_controls()
             messagebox.showwarning("Command blocked", str(error))
             self.update_port_display(port_num)
             return
 
-        token = time.time()
+        self.settings_refresh = None
+        token = object()
         port_key = (device_id, port_num)
         self.port_update_locks[port_key] = token
         self.refresh_write_controls()
 
-        def finished():
+        def finished(success):
             if self.port_update_locks.get(port_key) == token:
                 del self.port_update_locks[port_key]
                 if (self.controller is controller and self.selected_device
                         and self.selected_device["devId"] == device_id):
-                    self.update_port_display(port_num)
+                    if mode_change:
+                        self.refresh_write_controls()
+                        self.refresh_all()
+                    else:
+                        self.update_port_display(port_num)
+                    if not success:
+                        reason = self.scheduler.paused.get(str(device_id))
+                        messagebox.showwarning("Port command unconfirmed",
+                            f"Port {port_num} · {reason or 'Command cancelled or no response.'}\n"
+                            "Check the controller before trying again.")
 
         def do_update():
+            success = False
             try:
-                run()
+                success = run()
             finally:
-                self.root.after(500, finished)
+                self.root.after(500, lambda: finished(success))
 
         threading.Thread(target=do_update, daemon=True).start()
 
@@ -1449,8 +1492,12 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         
         try:
             settings = self.client.get_port_settings(self.selected_device["devId"], port_num)
-            speed = 0 if str(settings.get("atType")) == "1" else int(settings["onSelfSpead"])
-            self.display_speed(port_num, speed)
+            self.port_controls[port_num]["row"].set_settings(settings)
+            speed = number(settings.get("speak"))
+            if speed in range(11):
+                self.display_speed(port_num, speed)
+            elif str(settings.get("atType")) == "1":
+                self.display_speed(port_num, 0)
         except Exception as error:
             self.log(f"Port {port_num} readback unavailable: {error}")
         self.refresh_write_controls()
@@ -1776,7 +1823,10 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
 
     def refresh_all(self):
         try:
-            self.apply_inventory(self.client.get_devices(), self.client)
+            devices = self.client.get_devices()
+            self.apply_inventory(devices, self.client)
+            if devices and self.selected_device and self.selected_device.get("devType") is not None:
+                self.refresh_controller_settings()
         except Exception as e:
             self.log(f"Error refreshing device data: {e}")
 
@@ -1816,6 +1866,12 @@ class SimplifiedACInfinityGUI(ChartViews, ScheduleView):
         for port, data in online_ports(self.selected_device).items():
             if (self.selected_device["devId"], port) in self.port_update_locks:
                 continue
+            if port in self.port_controls and "curMode" in data:
+                row = self.port_controls[port]["row"]
+                if (number(data["curMode"]) != number(row.settings.get("atType"))
+                        or ("isOpenAutomation" in data and advanced(data) != advanced(row.settings))):
+                    row.set_settings(dict(row.settings, atType=data["curMode"],
+                                          isOpenAutomation=data.get("isOpenAutomation")))
             try:
                 speed = int(data.get("speak") or 0)
             except (ValueError, TypeError):
