@@ -4,7 +4,11 @@ Provides helper functions for common device operations.
 """
 
 from typing import Dict, List, Optional
-from ac_infinity_client import ACInfinityClient
+from ac_infinity_client import ACInfinityClient, AmbiguousManualWrite
+from cloud_policy import check_write, CloudError, CommandCancelled
+from port_modes import number
+from ports import online_ports
+from readings import decode_readings
 
 
 class DeviceController:
@@ -29,6 +33,78 @@ class DeviceController:
         """
         self.client = client
     
+    def target_reached(self, device_id, port, target):
+        """Require a known mode before replaying a potentially successful write."""
+        settings = self.client.get_port_settings(device_id, port)
+        mode = int(settings["atType"])
+        if target == 0:
+            return mode == self.MODE_OFF
+        return mode == self.MODE_ON and number(settings.get("speak", settings.get("onSelfSpead"))) == target
+
+    def set_manual_speed(self, device_id, port, target_speed, *, displayed_level=None):
+        """Ramp from live output. Confirm each step without replaying writes."""
+        import time
+
+        if type(target_speed) is not int or target_speed not in range(11):
+            raise ValueError("Speed must be between 0 and 10")
+        if displayed_level is None:
+            displayed_level = number(self.client.get_port_settings(device_id, port).get("speak"))
+        if displayed_level not in range(11):
+            raise CommandCancelled("Live output unavailable.")
+        current = displayed_level
+        while current != target_speed:
+            check_write()
+            level = current + (1 if target_speed > current else -1)
+            mode = self.MODE_ON if level else self.MODE_OFF
+            updates = {"atType": mode, "onSelfSpead": level}
+            if level:
+                updates["onSpead"] = level
+            else:
+                updates["offSpead"] = 0
+            ambiguous = False
+            try:
+                self.client.set_device_port(device_id, port, updates, expected_level=current)
+            except AmbiguousManualWrite:
+                # Never continue a ramp after an ambiguous response. Verify
+                # both the output and the manual on/off mode for a final step.
+                if level != target_speed:
+                    raise
+                ambiguous = True
+            # Only poll for confirmation. Another write could override an app change.
+            for delay in (0.6, 1.5, 2.5):
+                time.sleep(delay)
+                check_write()
+                device = next((d for d in self.client.get_devices()
+                               if str(d.get("devId")) == str(device_id)), None)
+                live = online_ports(device).get(port) if device else None
+                if ambiguous:
+                    if (not live or device["deviceInfo"].get("online") not in (1, "1")
+                            or number(live.get("curMode")) != mode
+                            or str(live.get("isOpenAutomation")) not in ("0", "False")):
+                        raise CloudError(f"Cloud code 100001. Port {port} status changed or unavailable.")
+                    if number(live.get("speak")) != level:
+                        continue
+                    actual = self.client.get_port_settings(device_id, port)
+                    if (isinstance(actual, dict) and str(actual.get("devId")) == str(device_id)
+                            and number(actual.get("externalPort")) == port
+                            and number(actual.get("atType")) == mode
+                            and str(actual.get("isOpenAutomation")) in ("0", "False")
+                            and number(actual.get("speak")) == level):
+                        check_write()
+                        return
+                    continue
+                if not live or number(live.get("curMode")) not in (1, 2):
+                    raise CommandCancelled("Port disconnected or left manual mode.")
+                if number(live.get("speak")) == level and number(live["curMode"]) == mode:
+                    break
+            else:
+                if ambiguous:
+                    raise CloudError(f"Cloud code 100001. Port {port} level {level} unconfirmed.")
+                raise CloudError(f"Port {port} did not confirm level {level}.")
+            current = level
+            if current != target_speed:
+                time.sleep(2.4)
+
     def set_speed_gradual(self, device_id: str, port: int, target_speed: int, step_delay: float = 0.5) -> Dict:
         """
         Gradually change port speed to avoid equipment damage.
@@ -44,12 +120,19 @@ class DeviceController:
         """
         import time
         
+        if type(target_speed) is not int or not 0 <= target_speed <= 10:
+            raise ValueError("Speed must be between 0 and 10")
+
         # Get current speed
         settings = self.client.get_port_settings(device_id, port)
-        current_speed = settings.get('onSelfSpead', 0)
+        current_speed = int(settings.get('speak', settings.get('onSelfSpead', 0)))
         
         # Determine direction
         if current_speed == target_speed:
+            if target_speed == 0:
+                return self.turn_off_port(device_id, port)
+            if int(settings.get("atType", self.MODE_ON)) != self.MODE_ON:
+                return self.turn_on_port(device_id, port, target_speed)
             return {"msg": "Already at target speed"}
         
         step = 1 if target_speed > current_speed else -1
@@ -267,60 +350,8 @@ class SensorMonitor:
         if not device:
             raise Exception(f"Device {device_id} not found")
         
-        device_info = device.get('deviceInfo', {})
-        
-        # Check for probe sensors first (these measure inside the tent)
-        # Sensors are located in deviceInfo.sensors, not at device root level
-        sensors = device_info.get('sensors', [])
-        probe_temp_f = None
-        probe_humidity = None
-        probe_vpd = None
-        
-        if sensors:
-            for sensor in sensors:
-                sensor_type = sensor.get('sensorType')
-                sensor_data = sensor.get('sensorData')
-                if sensor_data is not None:
-                    # Type 0 = Probe Temp F, Type 2 = Probe Humidity, Type 3 = Probe VPD
-                    if sensor_type == 0:
-                        probe_temp_f = sensor_data / 100.0
-                    elif sensor_type == 2:
-                        probe_humidity = sensor_data / 100.0
-                    elif sensor_type == 3:
-                        probe_vpd = sensor_data / 100.0
-        
-        # Use probe sensors if available, otherwise fall back to controller sensors
-        if probe_temp_f is not None:
-            temp_f = probe_temp_f
-            temp_c = (temp_f - 32) * 5/9
-        else:
-            # AC Infinity stores values as integers (multiply by 100)
-            temp_c = device_info.get('temperature', 0) / 100.0
-            temp_f = device_info.get('temperatureF', 0) / 100.0
-        
-        if probe_humidity is not None:
-            humidity = probe_humidity
-        else:
-            humidity = device_info.get('humidity', 0) / 100.0
-        
-        if probe_vpd is not None:
-            vpd = probe_vpd
-        else:
-            vpd = device_info.get('vpdnums', 0) / 100.0 if 'vpdnums' in device_info else None
-        
-        sensor_location = 'probe' if (probe_temp_f or probe_humidity or probe_vpd) else 'controller'
-        
-        readings = {
-            "temperature_c": temp_c,
-            "temperature_f": temp_f,
-            "humidity": humidity,
-            "vpd": vpd,
-            "online": device_info.get('online') == 1,
-            "sensor_location": sensor_location
-        }
-        
-        return readings
-    
+        return decode_readings(device.get("deviceInfo"))
+
     def get_history(self, device_id: str, hours: int = 24) -> List[Dict]:
         """
         Get historical sensor data.

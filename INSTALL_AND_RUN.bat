@@ -1,4 +1,5 @@
 @echo off
+cd /d "%~dp0"
 echo ========================================
 echo AC Infinity Controller - Setup
 echo ========================================
@@ -24,7 +25,7 @@ if not exist ".venv" (
 :: Install/update packages
 echo [2/3] Installing required packages...
 .venv\Scripts\python.exe -m pip install --upgrade pip --quiet
-.venv\Scripts\python.exe -m pip install requests pillow pystray --quiet
+.venv\Scripts\python.exe -m pip install -r requirements.txt
 if errorlevel 1 (
     echo ERROR: Failed to install packages
     pause
